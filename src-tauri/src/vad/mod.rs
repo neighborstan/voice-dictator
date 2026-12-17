@@ -1,8 +1,10 @@
 pub mod silero;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub use self::silero::SileroVad;
+
+const VAD_SAMPLE_RATE: u32 = crate::audio::preprocess::TARGET_SAMPLE_RATE;
 
 /// Размер кадра для Silero VAD v5 при 16kHz (32ms).
 pub const VAD_FRAME_SIZE: usize = 512;
@@ -40,18 +42,17 @@ pub enum SilenceStatus {
     Speech,
     /// Тишина, указана длительность с начала паузы.
     Silence(Duration),
-    /// Порог тишины превышен - нужно остановить запись.
+    /// Порог тишины достигнут - нужно остановить запись.
     SilenceTimeout,
 }
 
 /// Детектор тишины для auto-stop в toggle-режиме.
 ///
-/// Оборачивает `VoiceDetector` и отслеживает длительность тишины.
-/// Когда тишина превышает `threshold`, возвращает `SilenceTimeout`.
+/// Считает отсчёты тишины в аудио. Задержки обработки не влияют на длительность паузы.
 pub struct SilenceDetector<V: VoiceDetector> {
     vad: V,
-    silence_start: Option<Instant>,
-    threshold: Duration,
+    silence_samples: u64,
+    threshold_samples: u64,
 }
 
 impl<V: VoiceDetector> SilenceDetector<V> {
@@ -59,43 +60,53 @@ impl<V: VoiceDetector> SilenceDetector<V> {
     ///
     /// Невалидные значения (`NaN`, `inf`, отрицательные) заменяются дефолтом (10 сек).
     pub fn new(vad: V, threshold_sec: f32) -> Self {
-        const DEFAULT_THRESHOLD: f32 = 10.0;
-        let safe_threshold = if threshold_sec.is_finite() && threshold_sec >= 0.0 {
-            threshold_sec
+        let samples = threshold_sec * VAD_SAMPLE_RATE as f32;
+        let threshold_samples = if samples.is_finite() && samples >= 0.0 {
+            // Например, 4.064 с в f32 дают 65_024.004 вместо 65_024 отсчётов.
+            // Округление вверх сдвинуло бы срабатывание на целый кадр.
+            samples.round() as u64
         } else {
-            DEFAULT_THRESHOLD
+            10 * u64::from(VAD_SAMPLE_RATE)
         };
 
         Self {
             vad,
-            silence_start: None,
-            threshold: Duration::from_secs_f32(safe_threshold),
+            silence_samples: 0,
+            threshold_samples,
         }
     }
 
     /// Обрабатывает один кадр аудио и возвращает статус.
     pub fn process_frame(&mut self, frame: &[f32]) -> Result<SilenceStatus> {
-        let is_speech = self.vad.is_speech(frame)?;
-
-        if is_speech {
-            self.silence_start = None;
+        if frame.len() != VAD_FRAME_SIZE {
+            return Err(VadError::InvalidFrameSize {
+                expected: VAD_FRAME_SIZE,
+                got: frame.len(),
+            });
+        }
+        if self.vad.is_speech(frame)? {
+            self.silence_samples = 0;
             return Ok(SilenceStatus::Speech);
         }
 
-        let now = Instant::now();
-        let silence_start = *self.silence_start.get_or_insert(now);
-        let silence_duration = now.duration_since(silence_start);
-
-        if silence_duration >= self.threshold {
+        self.silence_samples = self.silence_samples.saturating_add(frame.len() as u64);
+        if self.silence_samples >= self.threshold_samples {
             Ok(SilenceStatus::SilenceTimeout)
         } else {
-            Ok(SilenceStatus::Silence(silence_duration))
+            Ok(SilenceStatus::Silence(Duration::from_secs_f64(
+                self.silence_samples as f64 / f64::from(VAD_SAMPLE_RATE),
+            )))
         }
+    }
+
+    /// Хвост последнего кадра сверх порога тишины, в моноотсчётах 16 кГц.
+    pub(crate) fn excess_samples(&self) -> u64 {
+        self.silence_samples.saturating_sub(self.threshold_samples)
     }
 
     /// Сбрасывает состояние детектора и внутреннего VAD.
     pub fn reset(&mut self) {
-        self.silence_start = None;
+        self.silence_samples = 0;
         self.vad.reset();
     }
 }
@@ -126,8 +137,7 @@ mod tests {
         }
 
         fn reset(&mut self) {
-            // Не сбрасываем index: StubVad возвращает ответы по порядку,
-            // сброс индекса нарушает последовательность в тестах SilenceDetector.
+            self.index = 0;
         }
     }
 
@@ -156,14 +166,14 @@ mod tests {
         let status = detector.process_frame(&frame).unwrap();
 
         // Then
-        assert!(matches!(status, SilenceStatus::Silence(_)));
+        assert_eq!(status, SilenceStatus::Silence(Duration::from_millis(32)));
     }
 
     #[test]
     fn silence_detector_should_reset_timer_on_speech() {
         // Given: silence then speech then silence
         let vad = StubVad::new(vec![false, true, false]);
-        let mut detector = SilenceDetector::new(vad, 5.0);
+        let mut detector = SilenceDetector::new(vad, 0.064);
         let frame = vec![0.0; VAD_FRAME_SIZE];
 
         // When
@@ -173,30 +183,54 @@ mod tests {
 
         // Then
         assert_eq!(speech, SilenceStatus::Speech);
-        assert!(matches!(after_speech, SilenceStatus::Silence(_)));
+        assert_eq!(
+            after_speech,
+            SilenceStatus::Silence(Duration::from_millis(32))
+        );
+        assert_eq!(
+            detector.process_frame(&frame).unwrap(),
+            SilenceStatus::SilenceTimeout
+        );
     }
 
     #[test]
-    fn silence_detector_should_timeout_after_threshold() {
-        // Given
-        let vad = StubVad::new(vec![false, false]);
-        let threshold_sec = 0.0;
-        let mut detector = SilenceDetector::new(vad, threshold_sec);
-        let frame = vec![0.0; VAD_FRAME_SIZE];
+    fn silence_detector_should_count_audio_until_exact_threshold() {
+        let mut detector = SilenceDetector::new(StubVad::new(vec![]), 4.064);
+        let frame = [0.0; VAD_FRAME_SIZE];
+        for i in 1..127 {
+            assert_eq!(
+                detector.process_frame(&frame).unwrap(),
+                SilenceStatus::Silence(Duration::from_millis(i * 32))
+            );
+        }
+        assert_eq!(
+            detector.process_frame(&frame).unwrap(),
+            SilenceStatus::SilenceTimeout
+        );
+    }
 
-        // When: первый кадр начинает тишину, второй превышает порог (0 сек)
-        let _ = detector.process_frame(&frame).unwrap();
-        let status = detector.process_frame(&frame).unwrap();
-
-        // Then
-        assert_eq!(status, SilenceStatus::SilenceTimeout);
+    #[test]
+    fn silence_detector_should_timeout_in_frame_crossing_threshold() {
+        let mut detector = SilenceDetector::new(StubVad::new(vec![]), 1.0);
+        let frame = [0.0; VAD_FRAME_SIZE];
+        for _ in 0..31 {
+            assert!(matches!(
+                detector.process_frame(&frame).unwrap(),
+                SilenceStatus::Silence(_)
+            ));
+        }
+        // 31 кадр содержит 992 мс, 32-й пересекает границу в 1 секунду.
+        assert_eq!(
+            detector.process_frame(&frame).unwrap(),
+            SilenceStatus::SilenceTimeout
+        );
     }
 
     #[test]
     fn silence_detector_should_reset_state() {
         // Given
         let vad = StubVad::new(vec![false, true]);
-        let mut detector = SilenceDetector::new(vad, 5.0);
+        let mut detector = SilenceDetector::new(vad, 0.064);
         let frame = vec![0.0; VAD_FRAME_SIZE];
 
         // When
@@ -205,22 +239,45 @@ mod tests {
         let status = detector.process_frame(&frame).unwrap();
 
         // Then
-        assert_eq!(status, SilenceStatus::Speech);
+        assert_eq!(status, SilenceStatus::Silence(Duration::from_millis(32)));
+        assert_eq!(
+            detector.process_frame(&frame).unwrap(),
+            SilenceStatus::Speech
+        );
     }
 
     #[test]
-    fn silence_detector_should_not_timeout_before_threshold() {
-        // Given
-        let vad = StubVad::new(vec![false]);
-        let mut detector = SilenceDetector::new(vad, 60.0);
-        let frame = vec![0.0; VAD_FRAME_SIZE];
+    fn silence_detector_should_reject_partial_frame_before_inference() {
+        let mut detector = SilenceDetector::new(StubVad::new(vec![true]), 1.0);
+        assert!(matches!(
+            detector.process_frame(&[0.0; 256]),
+            Err(VadError::InvalidFrameSize {
+                expected: VAD_FRAME_SIZE,
+                got: 256
+            })
+        ));
+        assert_eq!(
+            detector.process_frame(&[0.0; VAD_FRAME_SIZE]).unwrap(),
+            SilenceStatus::Speech
+        );
+    }
 
-        // When
-        let status = detector.process_frame(&frame).unwrap();
+    #[test]
+    fn silence_detector_should_propagate_inference_failure_without_counting_silence() {
+        struct FailedVad;
+        impl VoiceDetector for FailedVad {
+            fn is_speech(&mut self, _: &[f32]) -> Result<bool> {
+                Err(VadError::InferenceFailed("synthetic failure".into()))
+            }
 
-        // Then
-        assert!(matches!(status, SilenceStatus::Silence(_)));
-        assert_ne!(status, SilenceStatus::SilenceTimeout);
+            fn reset(&mut self) {}
+        }
+        let mut detector = SilenceDetector::new(FailedVad, 0.0);
+        assert!(matches!(
+            detector.process_frame(&[0.0; VAD_FRAME_SIZE]),
+            Err(VadError::InferenceFailed(_))
+        ));
+        assert_eq!(detector.silence_samples, 0);
     }
 
     #[test]
@@ -271,7 +328,7 @@ mod tests {
         let detector = SilenceDetector::new(vad, f32::NAN);
 
         // Then: should not panic, threshold = 10.0 sec default
-        assert_eq!(detector.threshold, Duration::from_secs(10));
+        assert_eq!(detector.threshold_samples, 160_000);
     }
 
     #[test]
@@ -283,7 +340,7 @@ mod tests {
         let detector = SilenceDetector::new(vad, -1.0);
 
         // Then
-        assert_eq!(detector.threshold, Duration::from_secs(10));
+        assert_eq!(detector.threshold_samples, 160_000);
     }
 
     #[test]
@@ -295,7 +352,7 @@ mod tests {
         let detector = SilenceDetector::new(vad, f32::INFINITY);
 
         // Then
-        assert_eq!(detector.threshold, Duration::from_secs(10));
+        assert_eq!(detector.threshold_samples, 160_000);
     }
 
     #[test]
@@ -304,9 +361,12 @@ mod tests {
         let vad = StubVad::new(vec![false]);
 
         // When
-        let detector = SilenceDetector::new(vad, 0.0);
+        let mut detector = SilenceDetector::new(vad, 0.0);
 
         // Then: zero is a valid threshold (immediate timeout)
-        assert_eq!(detector.threshold, Duration::from_secs(0));
+        assert_eq!(
+            detector.process_frame(&[0.0; VAD_FRAME_SIZE]).unwrap(),
+            SilenceStatus::SilenceTimeout
+        );
     }
 }

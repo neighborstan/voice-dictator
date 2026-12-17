@@ -1,5 +1,6 @@
 pub mod capture_cpal;
 pub mod encode;
+pub(crate) mod monitor;
 pub mod preprocess;
 
 /// Метаданные захваченного аудио (формат устройства).
@@ -23,11 +24,11 @@ pub enum AudioError {
     #[error("audio capture failed: {0}")]
     CaptureFailed(String),
 
-    #[error("already recording")]
-    AlreadyRecording,
+    #[error("silence detection failed, recording discarded: {0}")]
+    Detector(#[from] crate::vad::VadError),
 
-    #[error("capture not started")]
-    NotRecording,
+    #[error("No speech detected")]
+    NoSpeech,
 
     #[error("encoding failed: {0}")]
     EncodingFailed(String),

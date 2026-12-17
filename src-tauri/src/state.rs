@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::config::schema::RecordingMode;
 
@@ -21,6 +21,10 @@ pub enum AppState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum AppEvent {
+    /// Явная команда запуска, допустимая только в ожидании.
+    StartRecording,
+    /// Остановка без отмены обработки, если запись уже завершилась.
+    StopRecording,
     /// Toggle: начать/остановить запись
     HotkeyPressed,
     /// PTT: клавиша нажата
@@ -47,8 +51,7 @@ pub enum AppEvent {
 
 /// Чистая функция перехода состояний.
 ///
-/// Возвращает новое состояние. При невалидном переходе логирует
-/// warning и возвращает текущее состояние без изменений.
+/// При невалидном переходе возвращает текущее состояние без изменений.
 #[allow(dead_code)]
 pub fn transition(state: AppState, event: &AppEvent, mode: &RecordingMode) -> AppState {
     if let AppEvent::Failed(reason) = event {
@@ -57,6 +60,9 @@ pub fn transition(state: AppState, event: &AppEvent, mode: &RecordingMode) -> Ap
     }
 
     let new_state = match (state, event) {
+        (AppState::Idle, AppEvent::StartRecording) => AppState::Recording,
+        (AppState::Recording, AppEvent::StopRecording) => AppState::Transcribing,
+
         // Toggle: начать запись
         (AppState::Idle, AppEvent::HotkeyPressed) if *mode == RecordingMode::Toggle => {
             AppState::Recording
@@ -114,74 +120,140 @@ pub fn transition(state: AppState, event: &AppEvent, mode: &RecordingMode) -> Ap
     new_state
 }
 
-/// Потокобезопасное состояние приложения для Tauri.
-///
-/// Оборачивает текущее состояние и режим записи в Mutex
-/// для безопасного доступа из разных потоков.
-#[allow(dead_code)]
-pub struct SharedAppState {
-    state: Mutex<AppState>,
-    recording_mode: Mutex<RecordingMode>,
+#[derive(PartialEq, Eq)]
+enum HotkeyState {
+    Released,
+    Held,
+    // Только отпускание, связанное с текущей записью Push-to-talk, может её остановить.
+    StopOnRelease,
 }
 
-#[allow(dead_code)]
+struct Controls {
+    state: AppState,
+    mode: RecordingMode,
+    pending_mode: Option<RecordingMode>,
+    hotkey: HotkeyState,
+}
+
+/// Состояние диктовки и клавиш меняется под общей блокировкой.
+pub struct SharedAppState {
+    controls: Mutex<Controls>,
+}
+
 impl SharedAppState {
     /// Создает SharedAppState с начальным состоянием Idle.
     pub fn new(mode: RecordingMode) -> Self {
         Self {
-            state: Mutex::new(AppState::Idle),
-            recording_mode: Mutex::new(mode),
+            controls: Mutex::new(Controls {
+                state: AppState::Idle,
+                mode,
+                pending_mode: None,
+                hotkey: HotkeyState::Released,
+            }),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Controls> {
+        self.controls.lock().expect("state mutex poisoned")
     }
 
     /// Возвращает текущее состояние.
     pub fn current_state(&self) -> AppState {
-        *self.state.lock().expect("state mutex poisoned")
+        self.lock().state
     }
 
     /// Применяет событие и возвращает новое состояние.
-    ///
-    /// Атомарно читает текущее состояние, вычисляет переход
-    /// и записывает результат.
+    #[allow(dead_code)]
     pub fn dispatch(&self, event: &AppEvent) -> AppState {
-        let mut state = self.state.lock().expect("state mutex poisoned");
-        let mode = self.recording_mode.lock().expect("mode mutex poisoned");
-        let old = *state;
-        let new = transition(old, event, &mode);
-        if old != new {
-            tracing::info!(from = ?old, to = ?new, event = ?event, "state transition");
-        }
-        *state = new;
-        new
+        self.dispatch_with_old(event).1
     }
 
     /// Применяет событие и возвращает (old, new) атомарно.
-    ///
-    /// В отличие от `dispatch`, гарантирует что `old` прочитано
-    /// в том же lock-е, что и запись `new` - без гонки.
     pub fn dispatch_with_old(&self, event: &AppEvent) -> (AppState, AppState) {
-        let mut state = self.state.lock().expect("state mutex poisoned");
-        let mode = self.recording_mode.lock().expect("mode mutex poisoned");
-        let old = *state;
-        let new = transition(old, event, &mode);
-        if old != new {
-            tracing::info!(from = ?old, to = ?new, event = ?event, "state transition");
+        let mut controls = self.lock();
+        let old = controls.state;
+        let new = transition(old, event, &controls.mode);
+        if old == new {
+            return (old, new);
         }
-        *state = new;
+
+        controls.state = new;
+        if new == AppState::Idle {
+            if let Some(mode) = controls.pending_mode.take() {
+                controls.mode = mode;
+            }
+        }
+        if old == AppState::Recording && controls.hotkey == HotkeyState::StopOnRelease {
+            // Таймер или трей уже завершил запись. Ждём отпускания даже в следующей сессии.
+            controls.hotkey = HotkeyState::Held;
+        }
+        if new == AppState::Recording
+            && matches!(event, AppEvent::HotkeyDown)
+            && controls.hotkey == HotkeyState::Held
+        {
+            controls.hotkey = HotkeyState::StopOnRelease;
+        }
+        tracing::info!(from = ?old, to = ?new, event = ?event, "state transition");
         (old, new)
     }
 
-    /// Возвращает текущий режим записи.
+    /// Возвращает режим текущей диктовки либо режим следующей записи в Idle.
+    #[allow(dead_code)]
     pub fn recording_mode(&self) -> RecordingMode {
-        self.recording_mode
-            .lock()
-            .expect("mode mutex poisoned")
-            .clone()
+        self.lock().mode.clone()
     }
 
-    /// Устанавливает режим записи.
+    /// Смена режима в занятом состоянии вступает в силу при возврате в Idle.
     pub fn set_recording_mode(&self, mode: RecordingMode) {
-        *self.recording_mode.lock().expect("mode mutex poisoned") = mode;
+        let mut controls = self.lock();
+        if controls.state == AppState::Idle {
+            controls.mode = mode;
+        } else {
+            controls.pending_mode = Some(mode);
+        }
+    }
+
+    /// Проверяет, можно ли заменить действующее сочетание клавиш.
+    pub fn ensure_hotkey_change_allowed(&self) -> Result<(), String> {
+        let controls = self.lock();
+        if controls.state != AppState::Idle {
+            return Err(
+                "Cannot change the hotkey during dictation. Try again after dictation finishes."
+                    .to_string(),
+            );
+        }
+        if controls.hotkey != HotkeyState::Released {
+            return Err("Release the current hotkey before changing it.".to_string());
+        }
+        Ok(())
+    }
+
+    /// Преобразует физическое нажатие или отпускание в одну команду без автоповтора.
+    pub(crate) fn hotkey_event(&self, pressed: bool) -> Option<AppEvent> {
+        let mut controls = self.lock();
+        if !pressed {
+            let stop = controls.hotkey == HotkeyState::StopOnRelease;
+            controls.hotkey = HotkeyState::Released;
+            return stop.then_some(AppEvent::HotkeyUp);
+        }
+        if controls.hotkey != HotkeyState::Released {
+            return None;
+        }
+        controls.hotkey = HotkeyState::Held;
+        match (controls.state, &controls.mode) {
+            (AppState::Idle, RecordingMode::Toggle) => Some(AppEvent::StartRecording),
+            (AppState::Idle, RecordingMode::PushToTalk) => Some(AppEvent::HotkeyDown),
+            (AppState::Recording, RecordingMode::Toggle) => Some(AppEvent::StopRecording),
+            (AppState::Recording, RecordingMode::PushToTalk) => {
+                // Запись начата из трея. Теперь её можно остановить отпусканием хоткея.
+                controls.hotkey = HotkeyState::StopOnRelease;
+                None
+            }
+            (AppState::Transcribing | AppState::Enhancing | AppState::Pasting, _) => {
+                Some(AppEvent::Cancel)
+            }
+            (AppState::Error, _) => None,
+        }
     }
 }
 
@@ -593,6 +665,168 @@ mod tests {
 
         // Then
         assert_eq!(result, AppState::Recording);
+    }
+
+    fn press_hotkey(shared: &SharedAppState) -> AppState {
+        let command = shared.hotkey_event(true).expect("expected a fresh press");
+        shared.dispatch(&command)
+    }
+
+    #[test]
+    fn mode_change_should_apply_only_after_push_to_talk_finishes() {
+        let shared = SharedAppState::new(RecordingMode::PushToTalk);
+        assert_eq!(press_hotkey(&shared), AppState::Recording);
+
+        shared.set_recording_mode(RecordingMode::Toggle);
+        assert_eq!(shared.recording_mode(), RecordingMode::PushToTalk);
+        let release = shared.hotkey_event(false).unwrap();
+        assert_eq!(shared.dispatch(&release), AppState::Transcribing);
+        assert_eq!(shared.recording_mode(), RecordingMode::PushToTalk);
+        shared.dispatch(&AppEvent::TranscriptionDone);
+        shared.dispatch(&AppEvent::EnhancementDone);
+        assert_eq!(shared.recording_mode(), RecordingMode::PushToTalk);
+
+        assert_eq!(shared.dispatch(&AppEvent::PasteDone), AppState::Idle);
+        assert_eq!(shared.recording_mode(), RecordingMode::Toggle);
+        assert_eq!(press_hotkey(&shared), AppState::Recording);
+        assert_eq!(shared.hotkey_event(false), None);
+    }
+
+    #[test]
+    fn latest_saved_mode_should_apply_after_cancel_or_error() {
+        let shared = SharedAppState::default();
+        shared.dispatch(&AppEvent::StartRecording);
+        shared.set_recording_mode(RecordingMode::PushToTalk);
+        assert_eq!(
+            shared.dispatch(&AppEvent::SilenceTimeout),
+            AppState::Transcribing
+        );
+        shared.set_recording_mode(RecordingMode::Toggle);
+        shared.dispatch(&AppEvent::Cancel);
+        assert_eq!(shared.recording_mode(), RecordingMode::Toggle);
+
+        shared.dispatch(&AppEvent::StartRecording);
+        shared.set_recording_mode(RecordingMode::PushToTalk);
+        shared.dispatch(&AppEvent::Failed("stream interrupted".into()));
+        assert_eq!(shared.recording_mode(), RecordingMode::Toggle);
+        shared.dispatch(&AppEvent::ErrorAcknowledged);
+        assert_eq!(shared.recording_mode(), RecordingMode::PushToTalk);
+    }
+
+    #[test]
+    fn toggle_should_ignore_repeats_until_each_release() {
+        let shared = SharedAppState::default();
+        assert_eq!(press_hotkey(&shared), AppState::Recording);
+        assert_eq!(shared.hotkey_event(true), None);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(press_hotkey(&shared), AppState::Transcribing);
+        assert_eq!(shared.hotkey_event(true), None);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(press_hotkey(&shared), AppState::Idle);
+        assert_eq!(shared.hotkey_event(true), None);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(press_hotkey(&shared), AppState::Recording);
+    }
+
+    #[test]
+    fn held_hotkey_should_ignore_repeats_across_timeout_and_idle() {
+        for mode in [RecordingMode::PushToTalk, RecordingMode::Toggle] {
+            let shared = SharedAppState::new(mode);
+            assert_eq!(press_hotkey(&shared), AppState::Recording);
+            shared.dispatch(&AppEvent::MaxDurationTimeout);
+            assert_eq!(shared.hotkey_event(true), None);
+            shared.dispatch(&AppEvent::TranscriptionDone);
+            shared.dispatch(&AppEvent::EnhancementDone);
+            assert_eq!(shared.dispatch(&AppEvent::PasteDone), AppState::Idle);
+            assert_eq!(shared.hotkey_event(true), None);
+            assert_eq!(shared.hotkey_event(false), None);
+            assert_eq!(press_hotkey(&shared), AppState::Recording);
+        }
+    }
+
+    #[test]
+    fn push_to_talk_should_allow_a_new_press_to_cancel_after_timeout() {
+        let shared = SharedAppState::new(RecordingMode::PushToTalk);
+        press_hotkey(&shared);
+        shared.dispatch(&AppEvent::MaxDurationTimeout);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(press_hotkey(&shared), AppState::Idle);
+        assert_eq!(shared.hotkey_event(true), None);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(press_hotkey(&shared), AppState::Recording);
+    }
+
+    #[test]
+    fn tray_recording_should_ignore_release_from_previous_push_to_talk() {
+        let shared = SharedAppState::new(RecordingMode::PushToTalk);
+        press_hotkey(&shared);
+        shared.dispatch(&AppEvent::StopRecording);
+        shared.dispatch(&AppEvent::Cancel);
+        assert_eq!(
+            shared.dispatch(&AppEvent::StartRecording),
+            AppState::Recording
+        );
+        assert_eq!(shared.hotkey_event(true), None);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(shared.current_state(), AppState::Recording);
+
+        // Новое удержание уже относится к записи, запущенной из трея.
+        assert_eq!(shared.hotkey_event(true), None);
+        let release = shared.hotkey_event(false).unwrap();
+        assert_eq!(shared.dispatch(&release), AppState::Transcribing);
+    }
+
+    #[test]
+    fn late_stop_should_not_cancel_processing_or_start_another_recording() {
+        for mode in [RecordingMode::Toggle, RecordingMode::PushToTalk] {
+            let shared = SharedAppState::new(mode);
+            assert_eq!(
+                shared.dispatch(&AppEvent::StartRecording),
+                AppState::Recording
+            );
+            assert_eq!(
+                shared.dispatch(&AppEvent::StartRecording),
+                AppState::Recording
+            );
+            shared.dispatch(&AppEvent::MaxDurationTimeout);
+            assert_eq!(
+                shared.dispatch(&AppEvent::StopRecording),
+                AppState::Transcribing
+            );
+            shared.dispatch(&AppEvent::Cancel);
+            assert_eq!(shared.dispatch(&AppEvent::StopRecording), AppState::Idle);
+        }
+    }
+
+    #[test]
+    fn hotkey_should_remain_registered_until_release_even_after_the_time_limit() {
+        let shared = SharedAppState::new(RecordingMode::PushToTalk);
+        assert_eq!(press_hotkey(&shared), AppState::Recording);
+        shared.dispatch(&AppEvent::MaxDurationTimeout);
+        shared.dispatch(&AppEvent::Cancel);
+        assert_eq!(shared.current_state(), AppState::Idle);
+        assert!(shared.ensure_hotkey_change_allowed().is_err());
+        assert_eq!(shared.hotkey_event(false), None);
+        assert!(shared.ensure_hotkey_change_allowed().is_ok());
+    }
+
+    #[test]
+    fn hotkey_changes_should_be_allowed_only_when_idle() {
+        let shared = SharedAppState::default();
+        assert!(shared.ensure_hotkey_change_allowed().is_ok());
+        for event in [
+            AppEvent::StartRecording,
+            AppEvent::StopRecording,
+            AppEvent::TranscriptionDone,
+            AppEvent::EnhancementDone,
+            AppEvent::Failed("test error".into()),
+        ] {
+            shared.dispatch(&event);
+            let message = shared.ensure_hotkey_change_allowed().unwrap_err();
+            assert!(message.contains("Try again after dictation finishes"));
+        }
+        shared.dispatch(&AppEvent::ErrorAcknowledged);
+        assert!(shared.ensure_hotkey_change_allowed().is_ok());
     }
 
     #[test]

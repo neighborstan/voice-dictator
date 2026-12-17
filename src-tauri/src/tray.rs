@@ -5,8 +5,7 @@ use tauri::menu::{MenuBuilder, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::config::schema::RecordingMode;
-use crate::state::{AppEvent, AppState, SharedAppState};
+use crate::state::{AppEvent, AppState};
 
 const TRAY_ID: &str = "main";
 const ICON_SIZE: u32 = 32;
@@ -114,22 +113,8 @@ fn build_menu<R: Runtime>(
 /// Обработчик кликов по пунктам tray-меню.
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
     match menu_id {
-        "start_recording" => {
-            let shared = app.state::<SharedAppState>();
-            let event = match shared.recording_mode() {
-                RecordingMode::Toggle => AppEvent::HotkeyPressed,
-                RecordingMode::PushToTalk => AppEvent::HotkeyDown,
-            };
-            crate::dispatch_and_update(app, event);
-        }
-        "stop_recording" => {
-            let shared = app.state::<SharedAppState>();
-            let event = match shared.recording_mode() {
-                RecordingMode::Toggle => AppEvent::HotkeyPressed,
-                RecordingMode::PushToTalk => AppEvent::HotkeyUp,
-            };
-            crate::dispatch_and_update(app, event);
-        }
+        "start_recording" => crate::dispatch_and_update(app, AppEvent::StartRecording),
+        "stop_recording" => crate::dispatch_and_update(app, AppEvent::StopRecording),
         "cancel" => crate::dispatch_and_update(app, AppEvent::Cancel),
         "dismiss_error" => crate::dispatch_and_update(app, AppEvent::ErrorAcknowledged),
         "settings" => {

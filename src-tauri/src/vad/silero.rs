@@ -1,14 +1,14 @@
 use ndarray::Array3;
 use ort::session::Session;
-use ort::value::{Tensor, TensorRef};
+use ort::value::TensorRef;
 
-use super::{VadError, VoiceDetector, VAD_FRAME_SIZE};
+use super::{VadError, VoiceDetector, VAD_FRAME_SIZE, VAD_SAMPLE_RATE};
 
 /// Размер LSTM-состояния в Silero VAD v5.
 const STATE_DIM: usize = 128;
 
-/// Sample rate (Silero VAD работает на 16kHz).
-const SAMPLE_RATE: i64 = 16000;
+/// Для 16 кГц Silero ожидает перед 512 новыми отсчётами хвост прошлого кадра.
+const CONTEXT_SIZE: usize = 64;
 
 /// Модель Silero VAD v5 вшита в бинарник.
 static MODEL_BYTES: &[u8] = include_bytes!("../../resources/silero_vad.onnx");
@@ -20,6 +20,7 @@ static MODEL_BYTES: &[u8] = include_bytes!("../../resources/silero_vad.onnx");
 pub struct SileroVad {
     session: Session,
     state: Array3<f32>,
+    context: [f32; CONTEXT_SIZE],
     threshold: f32,
 }
 
@@ -39,6 +40,7 @@ impl SileroVad {
         Ok(Self {
             session,
             state: Array3::<f32>::zeros((2, 1, STATE_DIM)),
+            context: [0.0; CONTEXT_SIZE],
             threshold,
         })
     }
@@ -52,10 +54,19 @@ impl SileroVad {
             });
         }
 
-        let input = TensorRef::from_array_view(([1_usize, frame.len()], frame))
+        if !frame.iter().all(|sample| sample.is_finite()) {
+            return Err(VadError::InferenceFailed("non-finite audio sample".into()));
+        }
+
+        let mut samples = [0.0; CONTEXT_SIZE + VAD_FRAME_SIZE];
+        samples[..CONTEXT_SIZE].copy_from_slice(&self.context);
+        samples[CONTEXT_SIZE..].copy_from_slice(frame);
+        let input = TensorRef::from_array_view(([1_usize, samples.len()], samples.as_slice()))
             .map_err(|e| VadError::InferenceFailed(e.to_string()))?;
 
-        let sr = Tensor::<i64>::from_array(([1_usize], vec![SAMPLE_RATE].into_boxed_slice()))
+        // Встроенная модель объявляет sr скаляром типа int64.
+        let sample_rate = [i64::from(VAD_SAMPLE_RATE)];
+        let sr = TensorRef::from_array_view(((), sample_rate.as_slice()))
             .map_err(|e| VadError::InferenceFailed(e.to_string()))?;
 
         let state_view = TensorRef::from_array_view(self.state.view())
@@ -70,19 +81,36 @@ impl SileroVad {
             })
             .map_err(|e| VadError::InferenceFailed(e.to_string()))?;
 
-        let (_, prob_data) = outputs["output"]
+        let (_, probabilities) = outputs
+            .get("output")
+            .ok_or_else(|| VadError::InferenceFailed("missing output".into()))?
             .try_extract_tensor::<f32>()
             .map_err(|e| VadError::InferenceFailed(e.to_string()))?;
-        let speech_prob = prob_data[0];
+        let &[speech_prob] = probabilities else {
+            return Err(VadError::InferenceFailed(
+                "expected one speech probability".into(),
+            ));
+        };
+        if !(0.0..=1.0).contains(&speech_prob) {
+            return Err(VadError::InferenceFailed(
+                "invalid speech probability".into(),
+            ));
+        }
 
-        let new_state = outputs["stateN"]
+        let new_state = outputs
+            .get("stateN")
+            .ok_or_else(|| VadError::InferenceFailed("missing stateN".into()))?
             .try_extract_array::<f32>()
-            .map_err(|e| VadError::InferenceFailed(e.to_string()))?;
-        self.state = new_state
-            .into_dimensionality::<ndarray::Ix3>()
             .map_err(|e| VadError::InferenceFailed(e.to_string()))?
-            .to_owned();
+            .into_dimensionality::<ndarray::Ix3>()
+            .map_err(|e| VadError::InferenceFailed(e.to_string()))?;
+        if new_state.dim() != self.state.dim() || !new_state.iter().all(|v| v.is_finite()) {
+            return Err(VadError::InferenceFailed("invalid recurrent state".into()));
+        }
 
+        self.state.assign(&new_state);
+        self.context
+            .copy_from_slice(&frame[VAD_FRAME_SIZE - CONTEXT_SIZE..]);
         Ok(speech_prob)
     }
 }
@@ -94,6 +122,50 @@ impl VoiceDetector for SileroVad {
     }
 
     fn reset(&mut self) {
-        self.state = Array3::<f32>::zeros((2, 1, STATE_DIM));
+        self.state.fill(0.0);
+        self.context.fill(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_model_should_process_silence_and_tone_and_reset_context() {
+        let mut vad = SileroVad::new(0.5).unwrap();
+        let silence = [0.0; VAD_FRAME_SIZE];
+        let first = vad.speech_probability(&silence).unwrap();
+        assert!(first < 0.5);
+
+        // Синус проверяет непрерывность ввода без предположений о классификации тона.
+        let tone: [f32; VAD_FRAME_SIZE] = std::array::from_fn(|i| {
+            0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / VAD_SAMPLE_RATE as f32).sin()
+        });
+        let probability = vad.speech_probability(&tone).unwrap();
+        assert!((0.0..=1.0).contains(&probability));
+        assert_eq!(vad.context, tone[VAD_FRAME_SIZE - CONTEXT_SIZE..]);
+        assert!(vad.speech_probability(&silence).unwrap().is_finite());
+
+        vad.speech_probability(&tone).unwrap();
+        vad.reset();
+        assert_eq!(vad.context, [0.0; CONTEXT_SIZE]);
+        assert!(vad.state.iter().all(|&value| value == 0.0));
+        assert!((vad.speech_probability(&silence).unwrap() - first).abs() < 1e-6);
+    }
+
+    #[test]
+    fn embedded_model_should_reject_bad_frames_without_changing_state() {
+        let mut vad = SileroVad::new(0.5).unwrap();
+        assert!(matches!(
+            vad.speech_probability(&[0.0; 16]),
+            Err(VadError::InvalidFrameSize { .. })
+        ));
+        assert!(matches!(
+            vad.speech_probability(&[f32::NAN; VAD_FRAME_SIZE]),
+            Err(VadError::InferenceFailed(_))
+        ));
+        assert_eq!(vad.context, [0.0; CONTEXT_SIZE]);
+        assert!(vad.state.iter().all(|&value| value == 0.0));
     }
 }

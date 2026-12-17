@@ -1,18 +1,17 @@
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::config::schema::AppConfig;
+use crate::pipeline::PipelineState;
 use crate::state::AppState;
 
 /// Отправляет OS-уведомление о смене состояния.
 ///
-/// Проверяет `show_notifications` в конфиге. Если выключено - не отправляет.
+/// Использует настройку уведомлений, зафиксированную в начале записи.
 /// При ошибке отправки логирует warning, не блокирует pipeline.
 pub fn notify_state_change<R: Runtime>(app: &AppHandle<R>, old: AppState, new: AppState) {
-    let config = app.state::<std::sync::Mutex<AppConfig>>();
-    let show = config
-        .lock()
-        .expect("config mutex poisoned")
-        .show_notifications;
+    let show = app
+        .state::<PipelineState>()
+        .show_notifications
+        .load(std::sync::atomic::Ordering::Relaxed);
     if !show {
         return;
     }

@@ -97,7 +97,7 @@
         try {
           await invoke("update_hotkey", { hotkeyStr: config.hotkey });
         } catch (e) {
-          showStatus(`Invalid hotkey: ${e}. Settings not saved.`, "error");
+          showStatus(`Failed to change hotkey: ${e}. Settings not saved.`, "error");
           config.hotkey = current.hotkey;
           return;
         }
@@ -307,11 +307,15 @@
       <h3 class="section-title">Voice Activity Detection</h3>
       <div class="field checkbox">
         <label>
-          <input type="checkbox" bind:checked={config.vad_auto_stop} />
-          Auto-stop on silence
+          <input
+            type="checkbox"
+            bind:checked={config.vad_auto_stop}
+            disabled={config.recording_mode !== "toggle"}
+          />
+          Auto-stop on silence (Toggle only)
         </label>
       </div>
-      {#if config.vad_auto_stop}
+      {#if config.recording_mode === "toggle" && config.vad_auto_stop}
         <div class="field">
           <label for="vad-threshold">Silence Threshold (sec)</label>
           <input

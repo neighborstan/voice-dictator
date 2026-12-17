@@ -2,18 +2,19 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
-use crate::audio::capture_cpal::AudioCapture;
+use crate::audio::capture_cpal::{AudioCapture, CaptureControl};
+use crate::audio::monitor::{Captured, StopReason};
 use crate::audio::preprocess::{self, TARGET_SAMPLE_RATE};
 use crate::audio::CaptureFormat;
 use crate::config::schema::AppConfig;
 use crate::enhance::{EnhanceProvider, OpenAiEnhancer};
 use crate::notifications;
 use crate::paste::{self, PasteStatus};
-use crate::state::{AppEvent, SharedAppState};
+use crate::state::{AppEvent, AppState, SharedAppState};
 use crate::stt::{self, OpenAiSttClient};
 use crate::tray;
 
@@ -22,24 +23,54 @@ const PASTE_SHORTCUT: &str = "Cmd+V";
 #[cfg(not(target_os = "macos"))]
 const PASTE_SHORTCUT: &str = "Ctrl+V";
 
-/// Состояние pipeline, управляемое Tauri.
-///
-/// Хранит активный захват аудио, флаг отмены, таймаут безопасности
-/// и handle задачи pipeline для принудительного abort при отмене.
+/// Активность записи и обработки принадлежит одной диктовке.
+#[derive(Default)]
 pub struct PipelineState {
-    capture: Mutex<Option<AudioCapture>>,
+    capture: Mutex<Option<Arc<CaptureControl>>>,
+    processing: Mutex<Option<Processing>>,
+    pub(crate) show_notifications: AtomicBool,
+}
+
+struct Processing {
     cancel: Arc<AtomicBool>,
-    timeout_handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
-    pipeline_handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    task: tauri::async_runtime::JoinHandle<()>,
 }
 
 impl PipelineState {
     pub fn new() -> Self {
-        Self {
-            capture: Mutex::new(None),
-            cancel: Arc::new(AtomicBool::new(false)),
-            timeout_handle: Mutex::new(None),
-            pipeline_handle: Mutex::new(None),
+        Self::default()
+    }
+
+    fn begin_capture(&self, control: CaptureControl, config: &AppConfig) -> Arc<CaptureControl> {
+        self.cancel();
+        let recording = Arc::new(control);
+        self.show_notifications
+            .store(config.show_notifications, Ordering::Relaxed);
+        *self.capture.lock().expect("capture mutex poisoned") = Some(recording.clone());
+        recording
+    }
+
+    // Запоздалое завершение не должно забрать микрофон новой диктовки.
+    fn finish_capture(&self, recording: &Arc<CaptureControl>) -> bool {
+        self.capture
+            .lock()
+            .expect("capture mutex poisoned")
+            .take_if(|active| Arc::ptr_eq(active, recording))
+            .is_some()
+    }
+
+    fn cancel(&self) {
+        if let Some(recording) = self.capture.lock().expect("capture mutex poisoned").take() {
+            recording.stop();
+        }
+        if let Some(processing) = self
+            .processing
+            .lock()
+            .expect("processing mutex poisoned")
+            .take()
+        {
+            processing.cancel.store(true, Ordering::Release);
+            processing.task.abort();
         }
     }
 }
@@ -53,109 +84,62 @@ impl ResultText {
     }
 }
 
-// --- Public API (called from dispatch_and_update) ---
-
-/// Запускает захват аудио и таймаут безопасности.
-///
-/// Вызывается при переходе состояния Idle -> Recording.
-/// При ошибке: переходит в Error -> Idle с уведомлением.
-pub fn start_recording<R: Runtime>(app: &AppHandle<R>) {
-    let pipeline = app.state::<PipelineState>();
-
-    // Прерываем оставшуюся задачу предыдущего pipeline, чтобы отмененный
-    // и сразу перезапущенный pipeline не "ожил" после возврата из await.
-    if let Some(old_handle) = pipeline
-        .pipeline_handle
-        .lock()
-        .expect("pipeline_handle mutex poisoned")
-        .take()
-    {
-        old_handle.abort();
-        tracing::debug!("aborted leftover pipeline task on new recording start");
-    }
-
-    pipeline.cancel.store(false, Ordering::SeqCst);
-
-    let mut capture = match AudioCapture::new() {
-        Ok(c) => c,
+/// Запускает наблюдение за одной записью и фиксирует настройки до её завершения.
+pub fn start_recording<R: Runtime>(app: &AppHandle<R>, config: AppConfig) {
+    let (capture, control) = match AudioCapture::start() {
+        Ok(pair) => pair,
         Err(e) => {
-            tracing::error!(error = %e, "failed to create audio capture");
-            handle_pipeline_error(app, &format!("Microphone not available: {e}"));
+            handle_pipeline_error(app, &format!("Failed to start recording: {e}"));
             return;
         }
     };
-
-    if let Err(e) = capture.start_recording() {
-        tracing::error!(error = %e, "failed to start recording");
-        handle_pipeline_error(app, &format!("Failed to start recording: {e}"));
-        return;
-    }
-
-    *pipeline.capture.lock().expect("capture mutex poisoned") = Some(capture);
-
-    // Таймаут безопасности: авто-остановка по истечении max_recording_duration_sec
-    let max_sec = app
-        .state::<Mutex<AppConfig>>()
-        .lock()
-        .expect("config mutex poisoned")
-        .max_recording_duration_sec;
-
-    let app_handle = app.clone();
-    let handle = tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(max_sec as u64)).await;
-        tracing::info!(seconds = max_sec, "safety timeout reached, auto-stopping");
-        crate::dispatch_and_update(&app_handle, AppEvent::MaxDurationTimeout);
+    let recording = app.state::<PipelineState>().begin_capture(control, &config);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let captured =
+            tauri::async_runtime::spawn_blocking(move || (capture.record(&config), config)).await;
+        let app = handle.clone();
+        // В той же очереди, что и хоткей. Сначала проверяем принадлежность
+        // события записи, затем меняем состояние и запускаем распознавание.
+        if let Err(e) = handle.run_on_main_thread(move || {
+            let pipeline = app.state::<PipelineState>();
+            if !pipeline.finish_capture(&recording) {
+                return;
+            }
+            match captured {
+                Ok((Ok(data), config)) => finish_recording(&app, data, config),
+                Ok((Err(e), _)) => handle_pipeline_error(&app, &e.to_string()),
+                Err(_) => handle_pipeline_error(&app, "Audio capture failed. Recording discarded."),
+            }
+        }) {
+            tracing::error!(error = %e, "failed to dispatch recording result");
+        }
     });
-
-    *pipeline
-        .timeout_handle
-        .lock()
-        .expect("timeout mutex poisoned") = Some(handle);
 }
 
-/// Останавливает захват аудио и запускает pipeline обработки.
-///
-/// Вызывается при переходе состояния Recording -> Transcribing.
-pub fn stop_recording_and_run_pipeline<R: Runtime>(app: &AppHandle<R>) {
+/// Ручная остановка делит один путь завершения с автостопом и лимитом.
+pub fn stop_recording<R: Runtime>(app: &AppHandle<R>) {
     let pipeline = app.state::<PipelineState>();
-
-    if let Some(handle) = pipeline
-        .timeout_handle
-        .lock()
-        .expect("timeout mutex poisoned")
-        .take()
-    {
-        handle.abort();
+    let capture = pipeline.capture.lock().expect("capture mutex poisoned");
+    if let Some(recording) = capture.as_ref() {
+        recording.stop();
     }
+}
 
-    let mut capture = match pipeline
-        .capture
-        .lock()
-        .expect("capture mutex poisoned")
-        .take()
-    {
-        Some(c) => c,
-        None => {
-            tracing::warn!("no active recording to stop");
-            abort_pipeline(app);
-            return;
-        }
-    };
-
-    let (audio, format) = match capture.stop_recording() {
-        Ok(data) => data,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to stop recording");
-            handle_pipeline_error(app, &format!("Failed to stop recording: {e}"));
-            return;
-        }
-    };
-
-    let config = app
-        .state::<Mutex<AppConfig>>()
-        .lock()
-        .expect("config mutex poisoned")
-        .clone();
+fn finish_recording<R: Runtime>(app: &AppHandle<R>, data: Captured, config: AppConfig) {
+    tracing::info!(reason = ?data.reason, samples = data.samples.len(), "recording stopped");
+    let shared = app.state::<SharedAppState>();
+    if shared.current_state() == AppState::Recording {
+        let event = match data.reason {
+            StopReason::Limit => AppEvent::MaxDurationTimeout,
+            StopReason::Silence => AppEvent::SilenceTimeout,
+            StopReason::Manual => AppEvent::StopRecording,
+        };
+        dispatch_pipeline_event(app, event);
+    }
+    if shared.current_state() != AppState::Transcribing {
+        return;
+    }
 
     let api_key = match crate::config::secrets::load_api_key() {
         Ok(Some(key)) => key,
@@ -169,47 +153,24 @@ pub fn stop_recording_and_run_pipeline<R: Runtime>(app: &AppHandle<R>) {
         }
     };
 
-    let cancel = Arc::clone(&pipeline.cancel);
-    let app_handle = app.clone();
-
-    let handle = tauri::async_runtime::spawn(async move {
-        run_pipeline(app_handle, audio, format, config, api_key, cancel).await;
-    });
-
-    *pipeline
-        .pipeline_handle
+    let cancel = Arc::new(AtomicBool::new(false));
+    let task = tauri::async_runtime::spawn(run_pipeline(
+        app.clone(),
+        data.samples,
+        data.format,
+        config,
+        api_key,
+        cancel.clone(),
+    ));
+    *app.state::<PipelineState>()
+        .processing
         .lock()
-        .expect("pipeline_handle mutex poisoned") = Some(handle);
+        .expect("processing mutex poisoned") = Some(Processing { cancel, task });
 }
 
-/// Устанавливает флаг отмены для прерывания pipeline.
-///
-/// Вызывается при отмене обработки (хоткей или трей во время Transcribing/Enhancing/Pasting).
+/// Отменяет текущую диктовку, не переиспользуя её флаг в следующей.
 pub fn cancel_pipeline<R: Runtime>(app: &AppHandle<R>) {
-    let pipeline = app.state::<PipelineState>();
-    pipeline.cancel.store(true, Ordering::SeqCst);
-    tracing::info!("pipeline cancellation requested");
-
-    let timeout = pipeline
-        .timeout_handle
-        .lock()
-        .expect("timeout mutex poisoned")
-        .take();
-    if let Some(handle) = timeout {
-        handle.abort();
-    }
-
-    // Прерываем задачу pipeline, чтобы гарантировать остановку даже если
-    // новая запись стартует и сбросит флаг cancel.
-    let task = pipeline
-        .pipeline_handle
-        .lock()
-        .expect("pipeline_handle mutex poisoned")
-        .take();
-    if let Some(handle) = task {
-        handle.abort();
-        tracing::debug!("pipeline task aborted");
-    }
+    app.state::<PipelineState>().cancel();
 }
 
 // --- Pipeline core ---
@@ -546,29 +507,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pipeline_state_should_initialize_with_defaults() {
-        // Given / When
+    fn capture_should_accept_only_one_completion_for_the_current_session() {
         let state = PipelineState::new();
+        let control = CaptureControl::for_test();
+        let old = state.begin_capture(control, &AppConfig::default());
+        state.cancel();
 
-        // Then
-        assert!(state.capture.lock().unwrap().is_none());
-        assert!(!state.cancel.load(Ordering::SeqCst));
-        assert!(state.timeout_handle.lock().unwrap().is_none());
-        assert!(state.pipeline_handle.lock().unwrap().is_none());
+        let control = CaptureControl::for_test();
+        let active = state.begin_capture(control, &AppConfig::default());
+        assert!(!state.finish_capture(&old));
+        assert!(state.finish_capture(&active));
+        assert!(!state.finish_capture(&active));
     }
 
     #[test]
-    fn cancel_flag_should_toggle() {
-        // Given
+    fn capture_should_keep_notifications_until_next_recording() {
         let state = PipelineState::new();
-        assert!(!state.cancel.load(Ordering::SeqCst));
+        let control = CaptureControl::for_test();
+        let mut settings = AppConfig::default();
+        let active = state.begin_capture(control, &settings);
+        settings.show_notifications = false;
+        assert!(state.finish_capture(&active));
+        assert!(state.show_notifications.load(Ordering::Relaxed));
 
-        // When / Then
-        state.cancel.store(true, Ordering::SeqCst);
-        assert!(state.cancel.load(Ordering::SeqCst));
-
-        state.cancel.store(false, Ordering::SeqCst);
-        assert!(!state.cancel.load(Ordering::SeqCst));
+        let control = CaptureControl::for_test();
+        state.begin_capture(control, &settings);
+        assert!(!state.show_notifications.load(Ordering::Relaxed));
     }
 
     #[test]

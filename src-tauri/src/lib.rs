@@ -39,6 +39,9 @@ fn save_config(
     config_state: tauri::State<'_, Mutex<AppConfig>>,
     shared_state: tauri::State<'_, SharedAppState>,
 ) -> Result<(), String> {
+    if config_state.lock().expect("config mutex poisoned").hotkey != updated_config.hotkey {
+        shared_state.ensure_hotkey_change_allowed()?;
+    }
     config::storage::save_config(&updated_config).map_err(|e| e.to_string())?;
     shared_state.set_recording_mode(updated_config.recording_mode.clone());
     *config_state.lock().expect("config mutex poisoned") = updated_config;
@@ -52,6 +55,9 @@ fn reset_config(
     shared_state: tauri::State<'_, SharedAppState>,
 ) -> Result<AppConfig, String> {
     let defaults = AppConfig::default();
+    if config_state.lock().expect("config mutex poisoned").hotkey != defaults.hotkey {
+        shared_state.ensure_hotkey_change_allowed()?;
+    }
     config::storage::save_config(&defaults).map_err(|e| e.to_string())?;
     shared_state.set_recording_mode(defaults.recording_mode.clone());
     *config_state.lock().expect("config mutex poisoned") = defaults.clone();
@@ -134,6 +140,8 @@ fn copy_to_clipboard(text: String) -> Result<(), String> {
 /// Перерегистрирует глобальный хоткей (unregister all + register new).
 #[tauri::command]
 fn update_hotkey(app: AppHandle, hotkey_str: String) -> Result<(), String> {
+    app.state::<SharedAppState>()
+        .ensure_hotkey_change_allowed()?;
     app.global_shortcut()
         .unregister_all()
         .map_err(|e| format!("Failed to unregister hotkeys: {}", e))?;
@@ -181,7 +189,10 @@ fn open_settings_window_inner<R: Runtime>(app: &AppHandle<R>, url: WebviewUrl) {
 /// Перед началом записи проверяет наличие API-ключа. Если ключ не задан,
 /// открывает настройки и показывает уведомление.
 pub(crate) fn dispatch_and_update<R: Runtime>(app: &AppHandle<R>, event: AppEvent) {
-    if matches!(event, AppEvent::HotkeyPressed | AppEvent::HotkeyDown) {
+    if matches!(
+        event,
+        AppEvent::HotkeyPressed | AppEvent::HotkeyDown | AppEvent::StartRecording
+    ) {
         let shared = app.state::<SharedAppState>();
         if shared.current_state() == AppState::Idle && !config::secrets::has_api_key() {
             notifications::notify_error(app, "Set API key in Settings first");
@@ -198,20 +209,25 @@ pub(crate) fn dispatch_and_update<R: Runtime>(app: &AppHandle<R>, event: AppEven
     }
 
     tray::update_tray(app, new);
-    notifications::notify_state_change(app, old, new);
-
-    // Pipeline side effects triggered by state transitions
     handle_transition_side_effects(app, old, new);
+    if shared.current_state() == new {
+        notifications::notify_state_change(app, old, new);
+    }
 }
 
 /// Handles pipeline side effects triggered by state transitions.
 fn handle_transition_side_effects<R: Runtime>(app: &AppHandle<R>, old: AppState, new: AppState) {
     match (old, new) {
         (AppState::Idle, AppState::Recording) => {
-            pipeline::start_recording(app);
+            let config = app
+                .state::<Mutex<AppConfig>>()
+                .lock()
+                .expect("config mutex poisoned")
+                .clone();
+            pipeline::start_recording(app, config);
         }
         (AppState::Recording, AppState::Transcribing) => {
-            pipeline::stop_recording_and_run_pipeline(app);
+            pipeline::stop_recording(app);
         }
         (AppState::Transcribing | AppState::Enhancing | AppState::Pasting, AppState::Idle) => {
             pipeline::cancel_pipeline(app);
