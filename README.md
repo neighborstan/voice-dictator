@@ -105,6 +105,12 @@ C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Buil
 
 ## Сборка
 
+Для Windows x64 запустите `build.bat` из терминала. Скрипт загружает MSVC, читает версию из `src-tauri/tauri.conf.json` и запускает сборку Tauri без установщика. Готовый файл появится в `dist/Voice Dictator-<версия>-win-x64-Portable.exe`.
+
+По умолчанию Cargo собирает приложение в `src-tauri/target`. Если MSBuild сообщает о слишком длинном пути, задайте короткий абсолютный путь в переменной окружения `CARGO_TARGET_DIR`. Скрипт возьмёт EXE из подкаталога `release` в выбранном каталоге.
+
+При ошибке скрипт завершается с ненулевым кодом. Предыдущий EXE в `dist` заменяется только после успешной сборки и копирования. Проверить обработку ошибок в Windows можно командой `node --test tests/portable-build.test.mjs`. Она использует временные каталоги и не запускает сборку приложения.
+
 ```bash
 npm run build        # только фронтенд
 cargo tauri build    # полный бандл (в src-tauri/)
