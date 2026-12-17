@@ -359,7 +359,7 @@ pub(crate) async fn process_audio(
 
     tracing::info!(
         ms = step.elapsed().as_millis() as u64,
-        chars = raw_text.len(),
+        chars = raw_text.chars().count(),
         "STT complete"
     );
 
@@ -386,8 +386,8 @@ pub(crate) async fn process_audio(
             Ok(enhanced) => {
                 tracing::info!(
                     ms = step.elapsed().as_millis() as u64,
-                    raw_chars = raw_text.len(),
-                    enhanced_chars = enhanced.len(),
+                    raw_chars = raw_text.chars().count(),
+                    enhanced_chars = enhanced.chars().count(),
                     "enhance complete"
                 );
                 enhanced
@@ -409,7 +409,7 @@ pub(crate) async fn process_audio(
 
     tracing::info!(
         total_ms = pipeline_start.elapsed().as_millis() as u64,
-        chars = text.len(),
+        chars = text.chars().count(),
         "pipeline processing completed"
     );
 

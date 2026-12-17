@@ -3,7 +3,6 @@ pub mod openai;
 
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 pub use self::openai::OpenAiSttClient;
@@ -38,21 +37,21 @@ pub trait SttProvider: Send + Sync {
 /// Один фрагмент аудио для отправки в STT.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
-pub struct AudioChunk {
-    pub samples: Vec<f32>,
+pub struct AudioChunk<'a> {
+    pub samples: &'a [f32],
 }
 
 /// Overlap между чанками (секунды).
 const CHUNK_OVERLAP_SEC: f32 = 1.5;
 
-/// Минимальная длительность чанка (секунды), не делим дальше.
+/// Остаток короче этого порога присоединяем к текущему фрагменту.
 const MIN_CHUNK_SEC: f32 = 5.0;
 
 /// Максимальная длительность одного чанка по умолчанию (секунды).
 const DEFAULT_MAX_CHUNK_SEC: u32 = 30;
 
-/// Максимальное количество параллельных STT-запросов по умолчанию.
-const DEFAULT_MAX_CONCURRENT_STT_CHUNKS: u32 = 3;
+/// Максимальное количество параллельных запросов на одну диктовку.
+const MAX_CONCURRENT_STT_CHUNKS: u32 = 3;
 
 /// Начало зоны поиска тихого места для разреза (проценты от длины чанка).
 /// Ищем тишину в последних (100 - QUIET_SEARCH_START_PERCENT)% чанка.
@@ -65,7 +64,7 @@ const RMS_WINDOW_MS: u32 = 20;
 ///
 /// Если аудио укладывается в один чанк, кодирует и отправляет как есть.
 /// Для длинных записей: разбивает на чанки, кодирует каждый последовательно,
-/// транскрибирует параллельно через JoinSet + Semaphore, склеивает текст.
+/// транскрибирует до трёх одновременно и собирает текст в исходном порядке.
 pub async fn transcribe_audio<P: SttProvider + 'static>(
     provider: Arc<P>,
     samples: &[f32],
@@ -81,7 +80,7 @@ pub async fn transcribe_audio<P: SttProvider + 'static>(
     }
 
     let max_sec = max_chunk_sec.unwrap_or(DEFAULT_MAX_CHUNK_SEC).max(1);
-    let max_chunk_samples = max_sec as usize * sample_rate as usize;
+    let max_chunk_samples = (max_sec as usize).saturating_mul(sample_rate as usize);
 
     // Короткое аудио: один чанк, без параллелизма
     if samples.len() <= max_chunk_samples {
@@ -91,7 +90,7 @@ pub async fn transcribe_audio<P: SttProvider + 'static>(
     }
 
     tracing::info!(
-        "Audio too long ({:.1}s), splitting into chunks (max {}s each)",
+        "Splitting {:.1}s of audio with a target window of {}s",
         samples.len() as f32 / sample_rate as f32,
         max_sec
     );
@@ -103,7 +102,7 @@ pub async fn transcribe_audio<P: SttProvider + 'static>(
     // Кодирование чанков последовательно (CPU-bound, быстрое)
     let mut encoded_chunks = Vec::with_capacity(chunk_count);
     for (i, chunk) in chunks.iter().enumerate() {
-        let encoded = crate::audio::encode::encode_ogg_opus(&chunk.samples, sample_rate)
+        let encoded = crate::audio::encode::encode_ogg_opus(chunk.samples, sample_rate)
             .map_err(|e| SttError::EncodingFailed(e.to_string()))?;
         tracing::debug!(
             "Encoded chunk {}/{} ({:.1}s, {} bytes OGG)",
@@ -112,59 +111,51 @@ pub async fn transcribe_audio<P: SttProvider + 'static>(
             chunk.samples.len() as f32 / sample_rate as f32,
             encoded.len()
         );
-        encoded_chunks.push((i, encoded));
+        encoded_chunks.push(encoded);
     }
 
-    // Параллельная транскрипция через JoinSet + Semaphore
+    transcribe_chunks(provider, encoded_chunks, language, max_concurrent).await
+}
+
+async fn transcribe_chunks<P: SttProvider + 'static>(
+    provider: Arc<P>,
+    encoded_chunks: Vec<Vec<u8>>,
+    language: Option<&str>,
+    max_concurrent: Option<u32>,
+) -> Result<String> {
     let concurrent = max_concurrent
-        .unwrap_or(DEFAULT_MAX_CONCURRENT_STT_CHUNKS)
-        .max(1) as usize;
-    let semaphore = Arc::new(Semaphore::new(concurrent));
-    let language_owned: Option<String> = language.map(|s| s.to_string());
-
+        .unwrap_or(MAX_CONCURRENT_STT_CHUNKS)
+        .clamp(1, MAX_CONCURRENT_STT_CHUNKS) as usize;
+    let chunk_count = encoded_chunks.len();
+    let mut pending = encoded_chunks.into_iter().enumerate();
+    let mut texts = vec![String::new(); chunk_count];
     let mut join_set = JoinSet::new();
-    for (idx, encoded) in encoded_chunks {
-        let provider = Arc::clone(&provider);
-        let sem = Arc::clone(&semaphore);
-        let lang = language_owned.clone();
-
-        join_set.spawn(async move {
-            let _permit = sem.acquire().await.map_err(|_| SttError::WorkerFailed)?;
-            tracing::debug!("chunk {idx} started upload");
-            let start = std::time::Instant::now();
-            let text = provider.transcribe(&encoded, lang.as_deref()).await?;
-            tracing::debug!(
-                "chunk {idx} transcribed in {}ms",
-                start.elapsed().as_millis()
-            );
-            Ok::<(usize, String), SttError>((idx, text.trim().to_string()))
-        });
-    }
-
-    // Сборка результатов с fail-fast
-    let mut results: Vec<(usize, String)> = Vec::with_capacity(chunk_count);
-    while let Some(join_result) = join_set.join_next().await {
-        match join_result {
-            Ok(Ok(item)) => results.push(item),
-            Ok(Err(stt_err)) => {
-                join_set.abort_all();
-                return Err(stt_err);
-            }
-            Err(_) => {
-                join_set.abort_all();
-                return Err(SttError::WorkerFailed);
-            }
+    loop {
+        // Следующий фрагмент уходит лишь после успешного ответа. При ошибке
+        // выход из функции уничтожает JoinSet и отменяет оставшиеся запросы.
+        for (idx, encoded) in pending.by_ref().take(concurrent - join_set.len()) {
+            let provider = Arc::clone(&provider);
+            let lang = language.map(str::to_owned);
+            join_set.spawn(async move {
+                tracing::debug!("chunk {idx} started upload");
+                let start = std::time::Instant::now();
+                let text = provider.transcribe(&encoded, lang.as_deref()).await?;
+                tracing::debug!(
+                    "chunk {idx} transcribed in {}ms",
+                    start.elapsed().as_millis()
+                );
+                Ok::<_, SttError>((idx, text.trim().to_owned()))
+            });
         }
+
+        let Some(result) = join_set.join_next().await else {
+            break;
+        };
+        let (idx, text) = result.map_err(|_| SttError::WorkerFailed)??;
+        texts[idx] = text;
     }
 
-    // Сортировка по индексу чанка для правильного порядка текста
-    results.sort_by_key(|(idx, _)| *idx);
-    let texts: Vec<String> = results
-        .into_iter()
-        .map(|(_, text)| text)
-        .filter(|t| !t.is_empty())
-        .collect();
-
+    texts.retain(|text| !text.is_empty());
     tracing::info!(
         "all {chunk_count} chunks complete, {} non-empty texts",
         texts.len()
@@ -177,23 +168,19 @@ pub async fn transcribe_audio<P: SttProvider + 'static>(
 ///
 /// Пытается резать по тихим местам (минимум энергии).
 /// Если тихих мест нет, режет по таймеру с overlap.
-pub fn chunk_audio(samples: &[f32], sample_rate: u32, max_chunk_sec: u32) -> Vec<AudioChunk> {
+pub fn chunk_audio(samples: &[f32], sample_rate: u32, max_chunk_sec: u32) -> Vec<AudioChunk<'_>> {
     if sample_rate == 0 || max_chunk_sec == 0 {
         tracing::warn!(
             "Invalid chunking params (sample_rate={sample_rate}, max_chunk_sec={max_chunk_sec}), \
              returning audio as single chunk"
         );
-        return vec![AudioChunk {
-            samples: samples.to_vec(),
-        }];
+        return vec![AudioChunk { samples }];
     }
 
-    let max_chunk_samples = max_chunk_sec as usize * sample_rate as usize;
+    let max_chunk_samples = (max_chunk_sec as usize).saturating_mul(sample_rate as usize);
 
     if samples.len() <= max_chunk_samples {
-        return vec![AudioChunk {
-            samples: samples.to_vec(),
-        }];
+        return vec![AudioChunk { samples }];
     }
 
     let overlap_samples = (CHUNK_OVERLAP_SEC * sample_rate as f32) as usize;
@@ -206,7 +193,7 @@ pub fn chunk_audio(samples: &[f32], sample_rate: u32, max_chunk_sec: u32) -> Vec
 
         if remaining <= max_chunk_samples {
             chunks.push(AudioChunk {
-                samples: samples[offset..].to_vec(),
+                samples: &samples[offset..],
             });
             break;
         }
@@ -217,7 +204,7 @@ pub fn chunk_audio(samples: &[f32], sample_rate: u32, max_chunk_sec: u32) -> Vec
 
         let split_point = find_quiet_split_point(&samples[search_start..search_end], sample_rate)
             .map(|p| search_start + p)
-            .unwrap_or(offset + max_chunk_samples);
+            .unwrap_or(search_end);
 
         // Не создаем слишком маленький хвостик
         let actual_end = if samples.len() - split_point < min_chunk_samples {
@@ -227,14 +214,19 @@ pub fn chunk_audio(samples: &[f32], sample_rate: u32, max_chunk_sec: u32) -> Vec
         };
 
         chunks.push(AudioChunk {
-            samples: samples[offset..actual_end].to_vec(),
+            samples: &samples[offset..actual_end],
         });
 
         if actual_end >= samples.len() {
             break;
         }
 
-        offset = actual_end.saturating_sub(overlap_samples);
+        // При коротких окнах даже найденная граница может быть ближе 1,5 с.
+        // Оставляем минимум половину фрагмента для продвижения вперёд.
+        let overlap = overlap_samples.min((actual_end - offset) / 2);
+        let next_offset = actual_end - overlap;
+        debug_assert!(next_offset > offset);
+        offset = next_offset;
     }
 
     chunks
@@ -244,8 +236,8 @@ pub fn chunk_audio(samples: &[f32], sample_rate: u32, max_chunk_sec: u32) -> Vec
 ///
 /// Анализирует окна по 20ms с шагом 10ms. Возвращает смещение внутри `segment`.
 fn find_quiet_split_point(segment: &[f32], sample_rate: u32) -> Option<usize> {
-    let window_size = (sample_rate * RMS_WINDOW_MS / 1000) as usize;
-    if segment.len() < window_size * 2 {
+    let window_size = (u64::from(sample_rate) * u64::from(RMS_WINDOW_MS) / 1000) as usize;
+    if window_size < 2 || segment.len() < window_size * 2 {
         return None;
     }
 
@@ -406,40 +398,69 @@ mod tests {
     }
 
     #[test]
-    fn chunk_audio_should_not_create_tiny_trailing_chunk() {
-        // Given: 27s, max_chunk=25, remainder=2s < MIN_CHUNK_SEC
-        let sample_rate = 16_000u32;
-        let samples: Vec<f32> = vec![0.0; sample_rate as usize * 27];
+    fn chunk_audio_should_fold_in_only_tails_shorter_than_five_seconds() {
+        // Одно тихое окно 20 мс с центром ровно на 28-й секунде.
+        let split = 28 * 16_000;
+        let mut samples = vec![0.5; split + 5 * 16_000];
+        samples[split - 160..split + 160].fill(0.0);
 
-        // When
-        let chunks = chunk_audio(&samples, sample_rate, 25);
+        let shorter = &samples[..samples.len() - 1];
+        let merged = chunk_audio(shorter, 16_000, 30);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].samples.len(), shorter.len());
 
-        // Then: последний чанк >= MIN_CHUNK_SEC (или это единственный чанк)
-        if chunks.len() > 1 {
-            let last_sec = chunks.last().unwrap().samples.len() as f32 / sample_rate as f32;
+        let separate = chunk_audio(&samples, 16_000, 30);
+        assert_eq!(separate.len(), 2);
+        assert_eq!(separate[0].samples.len(), split);
+        assert_eq!(separate[1].samples.len(), 5 * 16_000 + 24_000);
+    }
+
+    #[test]
+    fn chunk_audio_should_advance_and_cover_a_full_minute_even_for_small_windows() {
+        // На ровном сигнале первая точка разреза для окон 1 и 2 с ближе
+        // стандартного перекрытия. Проверяем позиции срезов в исходном буфере.
+        let samples = vec![0.1; 16_000 * 60];
+        let source = samples.as_ptr_range();
+        for seconds in [0, 1, 2, 30] {
+            let chunks = chunk_audio(&samples, 16_000, seconds);
             assert!(
-                last_sec >= MIN_CHUNK_SEC,
-                "trailing chunk too short: {last_sec}s"
+                chunks.len() <= 180,
+                "window {seconds}s made too many chunks"
             );
+            if seconds == 0 {
+                assert_eq!(chunks.len(), 1);
+            } else {
+                assert!(chunks.len() > 1);
+            }
+            assert_eq!(chunks[0].samples.as_ptr(), source.start);
+            assert_eq!(
+                chunks.last().unwrap().samples.as_ptr_range().end,
+                source.end
+            );
+            for pair in chunks.windows(2) {
+                let prev = pair[0].samples.as_ptr_range();
+                let next = pair[1].samples.as_ptr_range();
+                assert!(next.start > prev.start && next.start <= prev.end);
+                assert!(next.end > prev.end);
+                if seconds == 30 {
+                    let overlap = &pair[0].samples[pair[0].samples.len() - 24_000..];
+                    assert!(std::ptr::eq(overlap, &pair[1].samples[..24_000]));
+                }
+            }
         }
     }
 
     #[test]
-    fn chunk_audio_should_cover_all_samples() {
-        // Given
-        let sample_rate = 16_000u32;
-        let total = sample_rate as usize * 55;
-        let samples: Vec<f32> = (0..total).map(|i| (i as f32) / total as f32).collect();
-
-        // When
-        let chunks = chunk_audio(&samples, sample_rate, 25);
-
-        // Then: первый и последний семпл присутствуют
-        assert_eq!(chunks.first().unwrap().samples[0], samples[0]);
-        assert_eq!(
-            *chunks.last().unwrap().samples.last().unwrap(),
-            *samples.last().unwrap()
-        );
+    fn chunk_audio_should_use_timer_if_rms_step_would_be_zero() {
+        for rate in [1, 49, 50, 99] {
+            let samples = vec![0.0; 10 * rate as usize];
+            let chunks = chunk_audio(&samples, rate, 1);
+            assert_eq!(chunks[0].samples.len(), rate as usize);
+            assert_eq!(
+                chunks.last().unwrap().samples.as_ptr_range().end,
+                samples.as_ptr_range().end
+            );
+        }
     }
 
     // -- find_quiet_split_point --
@@ -607,10 +628,11 @@ mod tests {
         .await;
 
         // Then
-        assert!(result.is_ok());
-        assert!(provider.call_count() >= 2, "expected >= 2 calls");
         let text = result.unwrap();
-        assert!(text.contains("first part"));
+        assert_eq!(provider.call_count(), 4);
+        for part in ["first part", "second part", "third part", "fourth part"] {
+            assert_eq!(text.matches(part).count(), 1);
+        }
     }
 
     #[tokio::test]
@@ -640,30 +662,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transcribe_audio_should_skip_empty_chunk_results() {
-        // Given
+    async fn transcribe_chunks_should_skip_empty_results_and_deduplicate_the_join() {
         let provider = Arc::new(StubSttProvider::with_responses(vec![
-            Ok("first".to_string()),
-            Ok("   ".to_string()), // empty after trim
-            Ok("third".to_string()),
-            Ok("fourth".to_string()),
+            Ok(" Наш план работ  ".to_string()),
+            Ok(" \n\t ".to_string()),
+            Ok("ПЛАН работ готов".to_string()),
+            Ok("  к проверке. ".to_string()),
         ]));
-        let samples = vec![0.1f32; 16_000 * 60];
-
-        // When
-        let result = transcribe_audio(
-            Arc::clone(&provider),
-            &samples,
-            16_000,
-            None,
-            Some(25),
-            None,
-        )
-        .await;
-
-        // Then
-        let text = result.unwrap();
-        assert!(!text.contains("   "));
+        let text = transcribe_chunks(provider, vec![vec![0]; 4], None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(text, "Наш план работ готов к проверке.");
     }
 
     // -- SttError --
@@ -727,82 +736,95 @@ mod tests {
         let provider = Arc::new(StubSttProvider::with_responses(vec![
             Ok("a".to_string()),
             Ok("b".to_string()),
-            Ok("c".to_string()),
-            Ok("d".to_string()),
-            Ok("e".to_string()),
-            Ok("f".to_string()),
         ]));
-        let samples = vec![0.1f32; 16_000 * 3]; // 3 seconds
+        // После первого разреза остаётся больше 5 с, срабатывает переход к следующему.
+        let samples = vec![0.1f32; 16_000 * 6];
 
         // When
-        let result =
-            transcribe_audio(Arc::clone(&provider), &samples, 16_000, None, Some(0), None).await;
-
-        // Then: should complete without hanging
-        assert!(result.is_ok());
-    }
-
-    // -- parallel transcribe --
-
-    /// Провайдер, возвращающий размер полученных OGG-данных.
-    /// Позволяет проверить порядок чанков без зависимости от порядка вызовов.
-    struct SizeReportingStub;
-
-    impl SttProvider for SizeReportingStub {
-        async fn transcribe(&self, audio: &[u8], _language: Option<&str>) -> Result<String> {
-            Ok(format!("bytes:{}", audio.len()))
-        }
-    }
-
-    #[tokio::test]
-    async fn transcribe_audio_parallel_should_preserve_chunk_order() {
-        // Given: 60s -> несколько чанков. SizeReportingStub возвращает размер OGG,
-        // который уникален для каждого чанка.
-        let provider = Arc::new(SizeReportingStub);
-        let samples = vec![0.1f32; 16_000 * 60]; // 60s
-
-        // When: max_concurrent=3 (параллельно)
         let result = transcribe_audio(
             Arc::clone(&provider),
             &samples,
             16_000,
             None,
-            Some(25),
-            Some(3),
+            Some(0),
+            Some(1),
         )
         .await;
 
-        // Then: все тексты в порядке возрастания индекса чанка.
-        // Каждый чанк дает "bytes:N" где N - размер OGG. Первый чанк самый большой
-        // (или равен), последний может быть меньше. Проверяем что порядок
-        // соответствует порядку чанков, а не порядку завершения.
-        let text = result.unwrap();
-        let sizes: Vec<&str> = text.split_whitespace().collect();
-        assert!(
-            sizes.len() >= 2,
-            "expected >= 2 chunks, got {}",
-            sizes.len()
-        );
-        // Каждый элемент начинается с "bytes:"
-        for s in &sizes {
-            assert!(s.starts_with("bytes:"), "unexpected token: {s}");
+        // Then: should complete without hanging
+        assert_eq!(result.unwrap(), "a b");
+        assert_eq!(provider.call_count(), 2);
+    }
+
+    // -- parallel transcribe --
+
+    /// Первым байтом тестового фрагмента задаём его индекс. Порядок запуска
+    /// задач не влияет на то, какой ответ относится к какому фрагменту.
+    struct OrderedReplies {
+        order: [u8; 3],
+        ready: [tokio::sync::Notify; 3],
+    }
+
+    impl SttProvider for OrderedReplies {
+        async fn transcribe(&self, audio: &[u8], _language: Option<&str>) -> Result<String> {
+            let idx = audio[0];
+            let turn = self.order.iter().position(|&i| i == idx).unwrap();
+            if turn > 0 {
+                self.ready[turn - 1].notified().await;
+            }
+            self.ready[turn].notify_one();
+            Ok(["Начало", "Середина", "Конец"][idx as usize].into())
         }
-        // Порядок: размеры чанков должны соответствовать порядку разрезки,
-        // не порядку завершения HTTP-запросов.
-        // Первые чанки - полные (max_chunk_sec), последний - остаток.
-        // Проверяем что последний чанк не больше первого.
-        let first_size: usize = sizes[0].strip_prefix("bytes:").unwrap().parse().unwrap();
-        let last_size: usize = sizes
-            .last()
-            .unwrap()
-            .strip_prefix("bytes:")
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(
-            last_size <= first_size,
-            "last chunk ({last_size}) should be <= first ({first_size})"
+    }
+
+    #[tokio::test]
+    async fn transcribe_chunks_should_preserve_order_when_replies_arrive_out_of_order() {
+        for order in [[2, 1, 0], [2, 0, 1]] {
+            let provider = Arc::new(OrderedReplies {
+                order,
+                ready: Default::default(),
+            });
+            let work = transcribe_chunks(provider, vec![vec![0], vec![1], vec![2]], None, None);
+            let text = tokio::time::timeout(std::time::Duration::from_secs(3), work)
+                .await
+                .expect("all three chunks should run concurrently")
+                .unwrap();
+            assert_eq!(text, "Начало Середина Конец");
+        }
+    }
+
+    #[tokio::test]
+    async fn transcribe_chunks_should_not_start_a_waiting_chunk_after_an_error() {
+        struct FailingBatch {
+            started: AtomicUsize,
+            barrier: tokio::sync::Barrier,
+        }
+        impl SttProvider for FailingBatch {
+            async fn transcribe(&self, audio: &[u8], _language: Option<&str>) -> Result<String> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.barrier.wait().await;
+                if audio[0] == 0 {
+                    return Err(ApiError::AuthFailed.into());
+                }
+                std::future::pending().await
+            }
+        }
+
+        let provider = Arc::new(FailingBatch {
+            started: AtomicUsize::new(0),
+            barrier: tokio::sync::Barrier::new(3),
+        });
+        let work = transcribe_chunks(
+            Arc::clone(&provider),
+            vec![vec![0], vec![1], vec![2], vec![3]],
+            None,
+            Some(4),
         );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), work)
+            .await
+            .expect("a failed request should cancel pending work");
+        assert!(matches!(result, Err(SttError::Api(ApiError::AuthFailed))));
+        assert_eq!(provider.started.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

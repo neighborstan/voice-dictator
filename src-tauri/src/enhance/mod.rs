@@ -26,8 +26,8 @@ pub enum ValidationResult {
     Fallback(String),
 }
 
-/// Максимальная допустимая длина улучшенного текста (символов).
-const MAX_ENHANCED_CHARS: usize = 5000;
+/// Максимальная длина правки в символах Unicode после удаления внешних пробелов.
+const MAX_ENHANCED_CHARS: usize = 5_000;
 
 /// Минимальное отношение слов enhanced/raw (30%).
 const MIN_WORD_RATIO: f64 = 0.3;
@@ -48,6 +48,11 @@ pub fn validate_enhancement(raw: &str, enhanced: &str) -> ValidationResult {
 
     if enhanced_trimmed.is_empty() {
         tracing::warn!("Enhancement returned empty text, falling back to raw");
+        return ValidationResult::Fallback(raw.to_string());
+    }
+
+    if enhanced_trimmed.chars().nth(MAX_ENHANCED_CHARS).is_some() {
+        tracing::warn!("Enhancement exceeds {MAX_ENHANCED_CHARS} chars, falling back to raw");
         return ValidationResult::Fallback(raw.to_string());
     }
 
@@ -73,15 +78,6 @@ pub fn validate_enhancement(raw: &str, enhanced: &str) -> ValidationResult {
             );
             return ValidationResult::Fallback(raw.to_string());
         }
-    }
-
-    if enhanced_trimmed.len() > MAX_ENHANCED_CHARS {
-        let truncated: String = enhanced_trimmed.chars().take(MAX_ENHANCED_CHARS).collect();
-        tracing::warn!(
-            "Enhancement exceeds {MAX_ENHANCED_CHARS} chars ({}), truncating",
-            enhanced_trimmed.len()
-        );
-        return ValidationResult::Ok(truncated);
     }
 
     ValidationResult::Ok(enhanced_trimmed.to_string())
@@ -170,19 +166,29 @@ mod tests {
     }
 
     #[test]
-    fn validate_should_truncate_very_long_text() {
-        // Given
-        let raw = "a ".repeat(3000);
-        let enhanced = "b ".repeat(3000);
-
-        // When
-        let result = validate_enhancement(&raw, &enhanced);
-
-        // Then
-        match result {
-            ValidationResult::Ok(text) => assert!(text.len() <= MAX_ENHANCED_CHARS),
-            _ => panic!("Expected Ok with truncation"),
+    fn validate_should_apply_the_unicode_limit_after_trimming_and_keep_the_full_original() {
+        for symbol in ["a", "я", "\u{1D11E}"] {
+            let raw = format!("{} конец исходника", symbol.repeat(5_001));
+            for length in [4_999, 5_000, 5_001] {
+                // В обеих строках три слова, поэтому решение зависит только от длины.
+                let edited = format!("A B {}", symbol.repeat(length - 4));
+                let result = validate_enhancement(&raw, &format!("\t{edited} \n"));
+                let expected = if length <= 5_000 {
+                    ValidationResult::Ok(edited)
+                } else {
+                    ValidationResult::Fallback(raw.clone())
+                };
+                assert_eq!(result, expected, "symbol={symbol}, length={length}");
+            }
         }
+    }
+
+    #[test]
+    fn validate_should_enforce_the_character_limit_even_for_short_dictation() {
+        assert_eq!(
+            validate_enhancement("ok", &"а".repeat(5_001)),
+            ValidationResult::Fallback("ok".into())
+        );
     }
 
     #[test]

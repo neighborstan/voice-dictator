@@ -61,8 +61,9 @@ struct TextParam {
     verbosity: &'static str,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ResponsesResponse {
+    status: Option<String>,
     output: Vec<OutputItem>,
     #[serde(default)]
     usage: Option<UsageInfo>,
@@ -89,6 +90,7 @@ struct OutputItem {
     /// Тип элемента вывода (например: "message", "reasoning").
     #[serde(rename = "type", default)]
     r#type: String,
+    status: Option<String>,
     /// Блоки содержимого. Присутствуют только у items типа "message".
     #[serde(default)]
     content: Vec<ContentBlock>,
@@ -281,14 +283,26 @@ fn build_instructions(language: Option<&str>) -> String {
 /// Берёт только items с `type == "message"` и content-блоки с `type == "output_text"`,
 /// чтобы не включать reasoning-traces и служебные элементы в финальный текст.
 fn extract_output_text(resp: &ResponsesResponse, status: u16) -> Result<String> {
-    let text: String = resp
-        .output
-        .iter()
-        .filter(|item| item.r#type.is_empty() || item.r#type == "message")
-        .flat_map(|item| item.content.iter())
-        .filter(|block| block.r#type.is_empty() || block.r#type == "output_text")
-        .map(|block| block.text.as_str())
-        .collect();
+    // В ответах без статуса сохраняем прежний разбор. Явно незавершённое
+    // сообщение делает ненадёжным весь результат, даже при HTTP 200.
+    if !matches!(resp.status.as_deref(), None | Some("completed")) {
+        return Err(EnhanceError::InvalidResponse { status });
+    }
+
+    let mut text = String::new();
+    for item in &resp.output {
+        if !item.r#type.is_empty() && item.r#type != "message" {
+            continue;
+        }
+        if !matches!(item.status.as_deref(), None | Some("completed")) {
+            return Err(EnhanceError::InvalidResponse { status });
+        }
+        for block in &item.content {
+            if block.r#type.is_empty() || block.r#type == "output_text" {
+                text.push_str(&block.text);
+            }
+        }
+    }
 
     if text.trim().is_empty() {
         return Err(EnhanceError::InvalidResponse { status });
@@ -453,7 +467,7 @@ mod tests {
                 }],
                 ..Default::default()
             }],
-            usage: None,
+            ..Default::default()
         };
 
         // When
@@ -480,7 +494,7 @@ mod tests {
                 ],
                 ..Default::default()
             }],
-            usage: None,
+            ..Default::default()
         };
 
         // When
@@ -495,7 +509,7 @@ mod tests {
         // Given
         let resp = ResponsesResponse {
             output: vec![],
-            usage: None,
+            ..Default::default()
         };
 
         // When
@@ -519,7 +533,7 @@ mod tests {
                 }],
                 ..Default::default()
             }],
-            usage: None,
+            ..Default::default()
         };
 
         // When
@@ -550,7 +564,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            usage: None,
+            ..Default::default()
         };
 
         // When
@@ -565,9 +579,11 @@ mod tests {
         // Given: API возвращает reasoning-item (type="reasoning") и message-item (type="message").
         // reasoning-item не должен попасть в финальный текст, даже если у него есть content.
         let resp = ResponsesResponse {
+            status: Some("completed".into()),
             output: vec![
                 OutputItem {
                     r#type: "reasoning".to_string(),
+                    status: Some("incomplete".into()),
                     content: vec![ContentBlock {
                         r#type: "output_text".to_string(),
                         text: "internal reasoning trace".to_string(),
@@ -575,13 +591,14 @@ mod tests {
                 },
                 OutputItem {
                     r#type: "message".to_string(),
+                    status: Some("completed".into()),
                     content: vec![ContentBlock {
                         r#type: "output_text".to_string(),
                         text: "Final answer.".to_string(),
                     }],
                 },
             ],
-            usage: None,
+            ..Default::default()
         };
 
         // When
@@ -613,7 +630,7 @@ mod tests {
                 ],
                 ..Default::default()
             }],
-            usage: None,
+            ..Default::default()
         };
 
         // When
@@ -674,6 +691,37 @@ mod integration_tests {
 
         // Then
         assert_eq!(result.unwrap(), "Hello, world!");
+    }
+
+    #[tokio::test]
+    async fn enhance_should_discard_partial_text_when_response_or_message_is_incomplete() {
+        let raw = "первая часть и важный конец";
+        for (response_status, message_status) in
+            [("incomplete", "completed"), ("completed", "incomplete")]
+        {
+            let server = MockServer::start().await;
+            let response = serde_json::json!({
+                "status": response_status,
+                "output": [{
+                    "type": "message",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Первая часть "}]
+                }, {
+                    "type": "message",
+                    "status": message_status,
+                    "content": [{"type": "output_text", "text": "и"}]
+                }]
+            });
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = create_test_client(&server.uri()).await;
+            assert_eq!(client.do_enhance(raw, None).await.unwrap(), raw);
+        }
     }
 
     #[tokio::test]
