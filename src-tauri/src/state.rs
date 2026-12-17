@@ -93,14 +93,11 @@ pub fn transition(state: AppState, event: &AppEvent, mode: &RecordingMode) -> Ap
         (AppState::Enhancing, AppEvent::EnhancementDone) => AppState::Pasting,
         (AppState::Pasting, AppEvent::PasteDone) => AppState::Idle,
 
-        // Cancel из processing-состояний (hotkey или tray-меню)
+        // Во время вставки только PasteDone завершает работу после очистки буфера.
         (
-            AppState::Transcribing | AppState::Enhancing | AppState::Pasting,
-            AppEvent::HotkeyPressed,
+            AppState::Transcribing | AppState::Enhancing,
+            AppEvent::HotkeyPressed | AppEvent::Cancel,
         ) => AppState::Idle,
-        (AppState::Transcribing | AppState::Enhancing | AppState::Pasting, AppEvent::Cancel) => {
-            AppState::Idle
-        }
 
         // Error recovery
         (AppState::Error, AppEvent::ErrorAcknowledged) => AppState::Idle,
@@ -432,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn pasting_should_cancel_on_hotkey_press() {
+    fn pasting_should_wait_for_cleanup_on_hotkey_press() {
         // Given
         let state = AppState::Pasting;
         let mode = RecordingMode::Toggle;
@@ -441,7 +438,8 @@ mod tests {
         let new = transition(state, &AppEvent::HotkeyPressed, &mode);
 
         // Then
-        assert_eq!(new, AppState::Idle);
+        assert_eq!(new, AppState::Pasting);
+        assert_eq!(transition(new, &AppEvent::PasteDone, &mode), AppState::Idle);
     }
 
     #[test]
@@ -471,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn pasting_should_cancel_on_cancel_event() {
+    fn pasting_should_wait_for_cleanup_on_cancel_event() {
         // Given
         let state = AppState::Pasting;
         let mode = RecordingMode::Toggle;
@@ -480,7 +478,8 @@ mod tests {
         let new = transition(state, &AppEvent::Cancel, &mode);
 
         // Then
-        assert_eq!(new, AppState::Idle);
+        assert_eq!(new, AppState::Pasting);
+        assert_eq!(transition(new, &AppEvent::PasteDone, &mode), AppState::Idle);
     }
 
     // --- Error ---

@@ -65,7 +65,6 @@ fn build_menu<R: Runtime>(
     let mut builder = MenuBuilder::new(app);
 
     // Action items (контекстные по состоянию)
-    let has_action = true; // All states now have an action element
     match state {
         AppState::Idle => {
             let start = MenuItem::with_id(
@@ -81,6 +80,14 @@ fn build_menu<R: Runtime>(
             let stop =
                 MenuItem::with_id(app, "stop_recording", "Stop Recording", true, None::<&str>)?;
             builder = builder.item(&stop);
+        }
+        AppState::Pasting
+            if !app
+                .state::<crate::pipeline::PipelineState>()
+                .can_cancel_delivery() =>
+        {
+            let busy = MenuItem::with_id(app, "finishing", "Finishing...", false, None::<&str>)?;
+            builder = builder.item(&busy);
         }
         AppState::Transcribing | AppState::Enhancing | AppState::Pasting => {
             let cancel = MenuItem::with_id(app, "cancel", "Cancel Processing", true, None::<&str>)?;
@@ -98,9 +105,7 @@ fn build_menu<R: Runtime>(
 
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     if show_settings {
-        if has_action {
-            builder = builder.separator();
-        }
+        builder = builder.separator();
         let settings = MenuItem::with_id(app, "settings", "Settings...", true, None::<&str>)?;
         builder = builder.item(&settings).separator().item(&quit);
     } else {
@@ -122,7 +127,15 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
         }
         "quit" => {
             tracing::info!("quit requested from tray");
-            app.exit(0);
+            if app.state::<crate::state::SharedAppState>().current_state() == AppState::Pasting
+                && app
+                    .state::<crate::pipeline::PipelineState>()
+                    .quit_after_delivery()
+            {
+                update_tray(app, AppState::Pasting);
+            } else {
+                app.exit(0);
+            }
         }
         other => {
             tracing::warn!(id = %other, "unknown tray menu event");

@@ -1,41 +1,51 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
 
+  const AUTO_CLOSE_SECONDS = 10;
+
   let text = $state("");
+  let loadStatus = $state<"loading" | "ready" | "failed">("loading");
+  let copyStatus = $state<"idle" | "copying" | "copied" | "failed">("idle");
+  let closeStatus = $state<"idle" | "closing" | "failed">("idle");
+  let listenFailed = $state(false);
   let autoClose = $state(true);
-  let countdown = $state(10);
-  let copied = $state(false);
-  let copyError = $state("");
+  let countdown = $state(AUTO_CLOSE_SECONDS);
   let timer: ReturnType<typeof setInterval> | null = null;
-  let unlisten: (() => void) | null = null;
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let revision = 0;
+  let disposed = false;
 
   async function loadText() {
-    try {
-      const result = await invoke<string | null>("get_result_text");
-      text = result ?? "";
-    } catch (e) {
-      text = `Failed to load text: ${e}`;
+    if (disposed) return;
+    const request = ++revision;
+    stopTimer();
+    clearTimeout(copyTimer);
+    copyStatus = "idle";
+    loadStatus = "loading";
+
+    const result = await invoke<string | null>("get_result_text").catch(() => null);
+    // Новая диктовка могла прийти до ответа на предыдущий запрос.
+    if (disposed || request !== revision) return;
+    if (!result) {
+      loadStatus = "failed";
+      return;
     }
+
+    text = result;
+    loadStatus = "ready";
     resetCountdown();
   }
 
   function resetCountdown() {
-    countdown = 10;
-    copied = false;
     stopTimer();
-    if (autoClose) startTimer();
-  }
-
-  function startTimer() {
-    stopTimer();
+    countdown = AUTO_CLOSE_SECONDS;
+    if (!autoClose || loadStatus !== "ready" || closeStatus === "closing") return;
     timer = setInterval(() => {
       countdown -= 1;
-      if (countdown <= 0) {
-        closeWindow();
-      }
+      if (countdown <= 0) void closeWindow();
     }, 1000);
   }
 
@@ -47,73 +57,104 @@
   }
 
   async function copyText() {
+    if (!text || loadStatus === "loading" || copyStatus === "copying") return;
+    const request = revision;
+    clearTimeout(copyTimer);
+    copyStatus = "copying";
     try {
       await invoke("copy_to_clipboard", { text });
-      copied = true;
-      copyError = "";
-      setTimeout(() => {
-        copied = false;
+      if (disposed || request !== revision) return;
+      copyStatus = "copied";
+      copyTimer = setTimeout(() => {
+        copyStatus = "idle";
       }, 2000);
-    } catch (e) {
-      copyError = `${e}`;
-      setTimeout(() => {
-        copyError = "";
-      }, 5000);
+    } catch {
+      if (!disposed && request === revision) copyStatus = "failed";
     }
   }
 
   async function closeWindow() {
+    if (disposed || closeStatus === "closing") return;
     stopTimer();
+    closeStatus = "closing";
     try {
       await getCurrentWindow().close();
     } catch {
-      // Window might already be closing
+      if (disposed) return;
+      closeStatus = "failed";
+      autoClose = false;
     }
   }
 
   function handleAutoCloseChange(e: Event) {
     const target = e.target as HTMLInputElement;
     autoClose = target.checked;
-    if (autoClose) {
-      resetCountdown();
-    } else {
-      stopTimer();
-    }
+    if (autoClose) closeStatus = "idle";
+    resetCountdown();
   }
 
-  onMount(async () => {
-    await loadText();
-    unlisten = await listen("result-text-updated", () => {
-      loadText();
+  onMount(() => {
+    // Подписываемся до первого чтения, чтобы не пропустить обновление.
+    const subscription = listen("result-text-updated", loadText).catch(() => {
+      if (!disposed) listenFailed = true;
     });
-  });
+    void subscription.then(loadText);
 
-  onDestroy(() => {
-    stopTimer();
-    if (unlisten) unlisten();
+    return () => {
+      disposed = true;
+      stopTimer();
+      clearTimeout(copyTimer);
+      // Окно может закрыться до подтверждения подписки.
+      void subscription.then((unlisten) => unlisten?.()).catch(() => {
+        // При уничтожении окна IPC уже может быть недоступен.
+      });
+    };
   });
 </script>
 
 <div class="result">
   <h2>Dictation Result</h2>
-  <textarea readonly class="text-area">{text}</textarea>
+  <textarea readonly class="text-area" aria-label="Dictation result" value={text}></textarea>
   <div class="controls">
-    <button class="btn btn-primary" onclick={copyText}>
-      {copied ? "Copied!" : "Copy"}
+    <button
+      class="btn btn-primary"
+      onclick={copyText}
+      disabled={!text || loadStatus === "loading" || copyStatus === "copying"}
+    >
+      {copyStatus === "copied" ? "Copied!" : "Copy"}
     </button>
-    <button class="btn btn-secondary" onclick={closeWindow}>Close</button>
+    <button
+      class="btn btn-secondary"
+      onclick={closeWindow}
+      disabled={closeStatus === "closing"}
+    >
+      Close
+    </button>
   </div>
-  {#if copyError}
-    <div class="error">{copyError}</div>
+  {#if closeStatus === "failed"}
+    <div class="error" role="alert">Could not close the window. Try Close again.</div>
+  {/if}
+  {#if copyStatus === "failed"}
+    <div class="error" role="alert">Could not copy the text. Try Copy again.</div>
+  {/if}
+  {#if loadStatus === "failed"}
+    <div class="error" role="alert">
+      Could not load the latest result. {text ? "The previous text is still shown." : ""}
+      <button onclick={loadText}>Retry</button>
+    </div>
+  {/if}
+  {#if listenFailed}
+    <div class="error" role="alert">Close this window before the next dictation to get new results.</div>
   {/if}
   <div class="auto-close">
     <label>
       <input
         type="checkbox"
         checked={autoClose}
+        disabled={closeStatus === "closing"}
         onchange={handleAutoCloseChange}
       />
-      Auto-close after {countdown}s
+      Auto-close after {autoClose && loadStatus === "ready" ? countdown : AUTO_CLOSE_SECONDS}s
     </label>
   </div>
 </div>

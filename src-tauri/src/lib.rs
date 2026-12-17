@@ -123,18 +123,13 @@ async fn validate_api_key(
 /// Возвращает текст из последнего результата pipeline (для Result window).
 #[tauri::command]
 fn get_result_text(result: tauri::State<'_, ResultText>) -> Option<String> {
-    result.0.lock().expect("result mutex poisoned").clone()
+    result.text.lock().expect("result mutex poisoned").clone()
 }
 
 /// Копирует текст в системный буфер обмена через нативный API (arboard).
 #[tauri::command]
-fn copy_to_clipboard(text: String) -> Result<(), String> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
-    clipboard
-        .set_text(&text)
-        .map_err(|e| format!("Failed to copy: {e}"))?;
-    Ok(())
+fn copy_to_clipboard(result: tauri::State<'_, ResultText>, text: String) -> Result<(), String> {
+    result.copy(text)
 }
 
 /// Перерегистрирует глобальный хоткей (unregister all + register new).
@@ -202,6 +197,14 @@ pub(crate) fn dispatch_and_update<R: Runtime>(app: &AppHandle<R>, event: AppEven
     }
 
     let shared = app.state::<SharedAppState>();
+    if matches!(event, AppEvent::Cancel | AppEvent::HotkeyPressed)
+        && shared.current_state() == AppState::Pasting
+    {
+        // The worker must release the temporary clipboard before another session starts.
+        app.state::<pipeline::PipelineState>().cancel_delivery();
+        tray::update_tray(app, AppState::Pasting);
+        return;
+    }
     let (old, new) = shared.dispatch_with_old(&event);
 
     if old == new {
@@ -229,8 +232,9 @@ fn handle_transition_side_effects<R: Runtime>(app: &AppHandle<R>, old: AppState,
         (AppState::Recording, AppState::Transcribing) => {
             pipeline::stop_recording(app);
         }
-        (AppState::Transcribing | AppState::Enhancing | AppState::Pasting, AppState::Idle) => {
+        (AppState::Transcribing | AppState::Enhancing, AppState::Idle) => {
             pipeline::cancel_pipeline(app);
+            notifications::notify_delivery(app, notifications::DeliveryOutcome::Cancelled);
         }
         _ => {}
     }
@@ -261,7 +265,7 @@ pub fn run() {
         .manage(SharedAppState::new(recording_mode))
         .manage(Mutex::new(app_config))
         .manage(PipelineState::new())
-        .manage(ResultText::new())
+        .manage(ResultText::default())
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,

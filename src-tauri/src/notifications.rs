@@ -1,80 +1,86 @@
+use std::sync::atomic::Ordering;
+
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::pipeline::PipelineState;
 use crate::state::AppState;
 
-/// Отправляет OS-уведомление о смене состояния.
-///
-/// Использует настройку уведомлений, зафиксированную в начале записи.
-/// При ошибке отправки логирует warning, не блокирует pipeline.
+const TITLE: &str = "VoiceDictator";
+const ERROR_TITLE: &str = "VoiceDictator - Error";
+
+#[cfg(target_os = "macos")]
+const MANUAL_PASTE: &str = "Text is on the clipboard. Press Cmd+V to paste.";
+#[cfg(not(target_os = "macos"))]
+const MANUAL_PASTE: &str = "Text is on the clipboard. Press Ctrl+V to paste.";
+
+/// Итог диктовки без текста записи или данных системного буфера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryOutcome {
+    PasteSent,
+    ClipboardOnly,
+    ResultShown,
+    ResultFailed,
+    Cancelled,
+    RestoreFailed,
+    RestoreAndResultFailed,
+}
+
+/// Сообщает только о начале записи. Переход в Idle не определяет исход диктовки.
 pub fn notify_state_change<R: Runtime>(app: &AppHandle<R>, old: AppState, new: AppState) {
-    let show = app
-        .state::<PipelineState>()
-        .show_notifications
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if !show {
-        return;
-    }
-
-    if let Some((title, body)) = notification_text(old, new) {
-        if let Err(e) = send_notification(app, title, body) {
-            tracing::warn!(error = %e, "failed to send notification");
-        }
+    if let Some(body) = state_message(old, new, notifications_enabled(app)) {
+        send_notification(app, TITLE, body);
     }
 }
 
-/// Отправляет уведомление об ошибке.
-///
-/// Всегда показывается, независимо от `show_notifications` в конфиге,
-/// так как ошибки критичны и пользователь должен знать о проблеме.
+/// Сообщает об ошибке независимо от настройки обычных уведомлений.
 pub fn notify_error<R: Runtime>(app: &AppHandle<R>, message: &str) {
-    if let Err(e) = send_notification(app, "VoiceDictator - Error", message) {
-        tracing::warn!(error = %e, "failed to send error notification");
+    send_notification(app, ERROR_TITLE, message);
+}
+
+/// Выбирает одно уведомление по фактическому исходу доставки.
+pub(crate) fn notify_delivery<R: Runtime>(app: &AppHandle<R>, outcome: DeliveryOutcome) {
+    if let Some((title, body)) = delivery_message(outcome, notifications_enabled(app)) {
+        send_notification(app, title, body);
     }
 }
 
-/// Отправляет информационное уведомление.
-///
-/// Всегда показывается, независимо от `show_notifications` в конфиге.
-/// Для не-ошибочных ситуаций, требующих внимания пользователя.
-pub fn notify_info<R: Runtime>(app: &AppHandle<R>, message: &str) {
-    if let Err(e) = send_notification(app, "VoiceDictator", message) {
-        tracing::warn!(error = %e, "failed to send notification");
+// Настройка зафиксирована при старте текущей диктовки.
+fn notifications_enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.state::<PipelineState>()
+        .show_notifications
+        .load(Ordering::Relaxed)
+}
+
+fn state_message(old: AppState, new: AppState, show: bool) -> Option<&'static str> {
+    (show && old == AppState::Idle && new == AppState::Recording).then_some("Recording started")
+}
+
+fn delivery_message(outcome: DeliveryOutcome, show: bool) -> Option<(&'static str, &'static str)> {
+    match outcome {
+        DeliveryOutcome::PasteSent => show.then_some((TITLE, "Paste command sent")),
+        DeliveryOutcome::ClipboardOnly => Some((TITLE, MANUAL_PASTE)),
+        DeliveryOutcome::ResultShown => {
+            show.then_some((TITLE, "Copy your text from the Result window."))
+        }
+        DeliveryOutcome::ResultFailed => Some((ERROR_TITLE, "Could not show the Result window.")),
+        DeliveryOutcome::Cancelled => show.then_some((TITLE, "Processing cancelled")),
+        DeliveryOutcome::RestoreFailed => Some((
+            ERROR_TITLE,
+            "Could not restore the previous clipboard contents.",
+        )),
+        DeliveryOutcome::RestoreAndResultFailed => Some((
+            ERROR_TITLE,
+            "Could not restore the clipboard or show the Result window.",
+        )),
     }
 }
 
-/// Возвращает (title, body) для уведомления при переходе состояний.
-/// Возвращает (title, body) для уведомления при переходе состояний.
-///
-/// Уведомляем только о ключевых моментах (ТЗ FR-3): Recording started,
-/// Text inserted, Processing cancelled, Error. Промежуточные состояния
-/// (Transcribing, Enhancing, Pasting) не уведомляют - иначе спам.
-/// Возвращает `None` если уведомление не нужно.
-fn notification_text(old: AppState, new: AppState) -> Option<(&'static str, &'static str)> {
-    match new {
-        AppState::Recording => Some(("VoiceDictator", "Recording started")),
-        AppState::Idle if old == AppState::Pasting => Some(("VoiceDictator", "Text inserted")),
-        AppState::Idle if old == AppState::Error => Some(("VoiceDictator", "Error dismissed")),
-        AppState::Idle => Some(("VoiceDictator", "Processing cancelled")),
-        AppState::Error => Some(("VoiceDictator", "An error occurred")),
-        // Промежуточные: Transcribing, Enhancing, Pasting - без уведомлений
-        _ => None,
-    }
-}
-
-fn send_notification<R: Runtime>(
-    app: &AppHandle<R>,
-    title: &str,
-    body: &str,
-) -> Result<(), String> {
+fn send_notification<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str) {
     use tauri_plugin_notification::NotificationExt;
 
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .map_err(|e| e.to_string())
+    if let Err(error) = app.notification().builder().title(title).body(body).show() {
+        tracing::warn!(%error, "failed to send notification");
+    }
 }
 
 #[cfg(test)]
@@ -82,82 +88,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notification_text_should_report_recording_started() {
-        // Given / When
-        let result = notification_text(AppState::Idle, AppState::Recording);
-
-        // Then
-        let (title, body) = result.expect("should produce notification");
-        assert_eq!(title, "VoiceDictator");
-        assert_eq!(body, "Recording started");
-    }
-
-    #[test]
-    fn notification_text_should_report_text_inserted_after_pasting() {
-        // Given / When
-        let result = notification_text(AppState::Pasting, AppState::Idle);
-
-        // Then
-        let (title, body) = result.expect("should produce notification");
-        assert_eq!(title, "VoiceDictator");
-        assert_eq!(body, "Text inserted");
-    }
-
-    #[test]
-    fn notification_text_should_report_cancelled_when_idle_from_non_pasting() {
-        // Given / When
-        let result = notification_text(AppState::Transcribing, AppState::Idle);
-
-        // Then
-        let (title, body) = result.expect("should produce notification");
-        assert_eq!(title, "VoiceDictator");
-        assert_eq!(body, "Processing cancelled");
-    }
-
-    #[test]
-    fn notification_text_should_report_error_dismissed_when_idle_from_error() {
-        // Given / When
-        let result = notification_text(AppState::Error, AppState::Idle);
-
-        // Then
-        let (title, body) = result.expect("should produce notification");
-        assert_eq!(title, "VoiceDictator");
-        assert_eq!(body, "Error dismissed");
-    }
-
-    #[test]
-    fn notification_text_should_report_error() {
-        // Given / When
-        let result = notification_text(AppState::Recording, AppState::Error);
-
-        // Then
-        let (_, body) = result.expect("should produce notification");
-        assert_eq!(body, "An error occurred");
-    }
-
-    #[test]
-    fn notification_text_should_skip_intermediate_states() {
-        // Промежуточные состояния (Transcribing, Enhancing, Pasting) не уведомляют
-        assert!(notification_text(AppState::Recording, AppState::Transcribing).is_none());
-        assert!(notification_text(AppState::Transcribing, AppState::Enhancing).is_none());
-        assert!(notification_text(AppState::Enhancing, AppState::Pasting).is_none());
-    }
-
-    #[test]
-    fn key_transitions_should_produce_non_empty_text() {
-        let transitions = [
-            (AppState::Idle, AppState::Recording),
-            (AppState::Pasting, AppState::Idle),
-            (AppState::Transcribing, AppState::Idle),
-            (AppState::Error, AppState::Idle),
-            (AppState::Recording, AppState::Error),
+    fn state_changes_should_only_announce_recording_start_when_enabled() {
+        let states = [
+            AppState::Idle,
+            AppState::Recording,
+            AppState::Transcribing,
+            AppState::Enhancing,
+            AppState::Pasting,
+            AppState::Error,
         ];
+        for old in states {
+            for new in states {
+                let expected = match (old, new) {
+                    (AppState::Idle, AppState::Recording) => Some("Recording started"),
+                    _ => None,
+                };
+                assert_eq!(
+                    state_message(old, new, true),
+                    expected,
+                    "{old:?} -> {new:?}"
+                );
+                assert_eq!(state_message(old, new, false), None, "{old:?} -> {new:?}");
+            }
+        }
+    }
 
-        for (old, new) in transitions {
-            let (title, body) = notification_text(old, new)
-                .unwrap_or_else(|| panic!("expected text for {:?} -> {:?}", old, new));
-            assert!(!title.is_empty(), "empty title for {:?} -> {:?}", old, new);
-            assert!(!body.is_empty(), "empty body for {:?} -> {:?}", old, new);
+    #[test]
+    fn delivery_should_report_the_actual_outcome_when_enabled() {
+        let cases = [
+            (DeliveryOutcome::PasteSent, TITLE, "Paste command sent"),
+            (
+                DeliveryOutcome::ResultShown,
+                TITLE,
+                "Copy your text from the Result window.",
+            ),
+            (DeliveryOutcome::Cancelled, TITLE, "Processing cancelled"),
+        ];
+        for (outcome, title, body) in cases {
+            assert_eq!(
+                delivery_message(outcome, true),
+                Some((title, body)),
+                "{outcome:?}"
+            );
+            assert_eq!(delivery_message(outcome, false), None, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn delivery_should_always_report_manual_paste_and_failures() {
+        let manual_paste = if cfg!(target_os = "macos") {
+            "Text is on the clipboard. Press Cmd+V to paste."
+        } else {
+            "Text is on the clipboard. Press Ctrl+V to paste."
+        };
+        let cases = [
+            (DeliveryOutcome::ClipboardOnly, TITLE, manual_paste),
+            (
+                DeliveryOutcome::ResultFailed,
+                ERROR_TITLE,
+                "Could not show the Result window.",
+            ),
+            (
+                DeliveryOutcome::RestoreFailed,
+                ERROR_TITLE,
+                "Could not restore the previous clipboard contents.",
+            ),
+            (
+                DeliveryOutcome::RestoreAndResultFailed,
+                ERROR_TITLE,
+                "Could not restore the clipboard or show the Result window.",
+            ),
+        ];
+        for (outcome, title, body) in cases {
+            for show in [true, false] {
+                assert_eq!(
+                    delivery_message(outcome, show),
+                    Some((title, body)),
+                    "{outcome:?}, show={show}"
+                );
+            }
         }
     }
 }

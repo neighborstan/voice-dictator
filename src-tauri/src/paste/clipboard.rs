@@ -1,344 +1,588 @@
-use arboard::Clipboard;
+//! Временная запись в буфер Windows. Все операции одной вставки идут на одном потоке.
 
-/// Состояние сохраненного содержимого clipboard.
-#[derive(Debug)]
-enum SavedClipboard {
-    /// Clipboard содержал текст, который был успешно сохранен.
-    Text(String),
-    /// Clipboard был пуст или содержал нетекстовые данные (изображение, файлы).
-    /// При restore не трогаем clipboard - не хотим потерять non-text содержимое.
-    NonTextOrEmpty,
-    /// Save еще не вызывался.
-    NotSaved,
+use std::num::NonZeroU32;
+use std::ptr::{null, null_mut};
+use std::time::Duration;
+
+use windows_sys::core::w;
+use windows_sys::Win32::Foundation::{
+    GetLastError, GlobalFree, SetLastError, ERROR_SUCCESS, HGLOBAL, HWND,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GHND};
+use windows_sys::Win32::System::Ole::{CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+use super::PasteError;
+
+/// Восстановление только по явной команде. При ручной вставке результат остаётся в буфере.
+pub(super) struct ClipboardLease {
+    owner: OwnerWindow,
+    version: NonZeroU32,
+    saved: Vec<Block>,
 }
 
-/// Максимальное количество retry при `ClipboardOccupied`.
-const CLIPBOARD_RETRY_COUNT: u32 = 3;
+impl ClipboardLease {
+    pub(super) fn try_write(
+        text: &str,
+        can_write: impl FnOnce() -> bool,
+    ) -> super::Result<Option<Self>> {
+        let Some(text) = Block::unicode(text) else {
+            return Ok(None);
+        };
+        let Some(owner) = OwnerWindow::new() else {
+            return Ok(None);
+        };
+        let saved = {
+            let Some(mut locked) = owner.open() else {
+                return Ok(None);
+            };
+            let Some(saved) = write_locked(&mut locked, text, can_write)? else {
+                return Ok(None);
+            };
+            saved
+        };
+        // При CloseClipboard Windows добавляет синтезируемые форматы. Берём
+        // итоговую версию только при сохранении уникального владельца вставки.
+        let version = NonZeroU32::new(unsafe { GetClipboardSequenceNumber() });
+        if unsafe { GetClipboardOwner() } != owner.0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            owner,
+            version: version.ok_or_else(|| {
+                PasteError::ClipboardUnavailable("cannot verify clipboard version".into())
+            })?,
+            saved,
+        }))
+    }
 
-/// Задержка между retry (мс).
-const CLIPBOARD_RETRY_DELAY_MS: u64 = 50;
+    pub(super) fn is_current(&self) -> bool {
+        self.owner
+            .open()
+            .is_some_and(|locked| locked.owns_data() && locked.version() == Some(self.version))
+    }
 
-/// Менеджер буфера обмена с поддержкой save/restore.
-///
-/// Сохраняет текущее содержимое clipboard перед записью нового текста,
-/// чтобы восстановить его после вставки.
-pub struct ClipboardManager {
-    clipboard: Clipboard,
-    saved: SavedClipboard,
+    pub(super) fn restore(&mut self) -> super::Result<bool> {
+        // Получатель мог ещё не закрыть буфер после Ctrl+V.
+        for delay_ms in [0, 10, 20, 40] {
+            if delay_ms != 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if let Some(mut locked) = self.owner.open() {
+                return restore_locked(&mut locked, self.version, &mut self.saved);
+            }
+        }
+        Err(PasteError::ClipboardUnavailable("clipboard is busy".into()))
+    }
 }
 
-impl ClipboardManager {
-    /// Создает новый менеджер буфера обмена.
-    pub fn new() -> super::Result<Self> {
-        let clipboard =
-            Clipboard::new().map_err(|e| super::PasteError::ClipboardUnavailable(e.to_string()))?;
-        Ok(Self {
-            clipboard,
-            saved: SavedClipboard::NotSaved,
-        })
+/// Снимок и замена выполняются за одно открытие буфера. В тестах вместо Win32
+/// используется буфер в памяти с управляемыми отказами.
+trait LockedClipboard {
+    type Data;
+
+    fn version(&self) -> Option<NonZeroU32>;
+    fn owns_data(&self) -> bool;
+    fn next_format(&self, after: u16) -> Option<u16>;
+    fn duplicate(&self, format: u16) -> Option<Self::Data>;
+    fn clear(&mut self) -> bool;
+    fn publish(&mut self, data: &mut Self::Data) -> bool;
+}
+
+fn snapshot<C: LockedClipboard>(clipboard: &C) -> Option<(NonZeroU32, Vec<C::Data>)> {
+    let before = clipboard.version()?;
+    let mut formats = Vec::new();
+    let mut format = 0;
+    loop {
+        format = clipboard.next_format(format)?;
+        if format == 0 {
+            break;
+        }
+        if !matches!(format, CF_UNICODETEXT | CF_TEXT | CF_OEMTEXT | CF_LOCALE)
+            || formats.contains(&format)
+        {
+            return None;
+        }
+        formats.push(format);
+    }
+    if formats == [CF_LOCALE] {
+        return None;
     }
 
-    /// Сохраняет текущее текстовое содержимое clipboard.
-    ///
-    /// - Текст -> сохраняется для последующего restore.
-    /// - Нет текста / пустой / non-text -> запоминает `NonTextOrEmpty` (restore будет no-op).
-    /// - `ClipboardOccupied` -> retry с backoff (до `CLIPBOARD_RETRY_COUNT` попыток).
-    /// - Прочие ошибки -> пробрасываются вверх.
-    pub fn save(&mut self) -> super::Result<()> {
-        match self.get_text_with_retry() {
-            Ok(text) => {
-                tracing::debug!("Clipboard content saved ({} chars)", text.len());
-                self.saved = SavedClipboard::Text(text);
-            }
-            Err(arboard::Error::ContentNotAvailable) => {
-                tracing::debug!("Clipboard has no text content, save as NonTextOrEmpty");
-                self.saved = SavedClipboard::NonTextOrEmpty;
-            }
-            Err(e) => {
-                tracing::warn!("Clipboard save failed: {e}");
-                return Err(super::PasteError::ClipboardUnavailable(e.to_string()));
-            }
+    // Учитываем и форматы, которые Windows синтезирует для обычного текста.
+    // До очистки готовы все копии, включая данные для отката при ошибке записи.
+    let saved = formats
+        .into_iter()
+        .map(|format| clipboard.duplicate(format))
+        .collect::<Option<Vec<_>>>()?;
+    Some((before, saved))
+}
+
+// Ok(None) означает безопасный отказ от записи. Err означает, что исходный
+// буфер уже был очищен и вернуть его полностью не удалось.
+fn write_locked<C: LockedClipboard>(
+    clipboard: &mut C,
+    mut text: C::Data,
+    can_write: impl FnOnce() -> bool,
+) -> super::Result<Option<Vec<C::Data>>> {
+    let Some((before, mut saved)) = snapshot(clipboard) else {
+        return Ok(None);
+    };
+    if !can_write() || clipboard.version() != Some(before) || !clipboard.clear() {
+        return Ok(None);
+    }
+    if !clipboard.publish(&mut text) {
+        publish_saved(clipboard, &mut saved)?;
+        return Ok(None);
+    }
+    Ok(Some(saved))
+}
+
+fn restore_locked<C: LockedClipboard>(
+    clipboard: &mut C,
+    expected: NonZeroU32,
+    saved: &mut [C::Data],
+) -> super::Result<bool> {
+    let current = clipboard.version().ok_or_else(|| {
+        PasteError::ClipboardUnavailable("cannot verify clipboard version".into())
+    })?;
+    if current != expected || !clipboard.owns_data() {
+        return Ok(false);
+    }
+    if !clipboard.clear() {
+        return Err(PasteError::ClipboardWrite("cannot clear clipboard".into()));
+    }
+    publish_saved(clipboard, saved)?;
+    Ok(true)
+}
+
+fn publish_saved<C: LockedClipboard>(
+    clipboard: &mut C,
+    saved: &mut [C::Data],
+) -> super::Result<()> {
+    // При отказе SetClipboardData дескриптор остаётся у нас. Повторяем
+    // передачу один раз и в любом случае пытаемся вернуть остальные форматы.
+    let mut failed = false;
+    for data in saved {
+        if !(0..2).any(|_| clipboard.publish(data)) {
+            failed = true;
         }
+    }
+    if failed {
+        Err(PasteError::ClipboardWrite(
+            "cannot restore clipboard data".into(),
+        ))
+    } else {
         Ok(())
     }
+}
 
-    /// Записывает текст в clipboard.
-    pub fn write(&mut self, text: &str) -> super::Result<()> {
-        self.clipboard
-            .set_text(text)
-            .map_err(|e| super::PasteError::ClipboardWrite(e.to_string()))?;
-        tracing::debug!("Text written to clipboard ({} chars)", text.len());
-        Ok(())
-    }
+/// Отдельное невидимое окно на каждую вставку. С NULL в OpenClipboard
+/// после EmptyClipboard нет владельца для SetClipboardData.
+struct OwnerWindow(HWND);
 
-    /// Восстанавливает ранее сохраненное содержимое clipboard.
-    ///
-    /// - `Text(s)` -> записывает сохраненный текст обратно.
-    /// - `NonTextOrEmpty` -> no-op (не трогаем clipboard, чтобы не потерять non-text данные).
-    /// - `NotSaved` -> no-op (save не вызывался).
-    pub fn restore(&mut self) -> super::Result<()> {
-        let saved = std::mem::replace(&mut self.saved, SavedClipboard::NotSaved);
-        match saved {
-            SavedClipboard::Text(content) => {
-                self.clipboard
-                    .set_text(&content)
-                    .map_err(|e| super::PasteError::ClipboardWrite(e.to_string()))?;
-                tracing::debug!("Clipboard content restored ({} chars)", content.len());
-            }
-            SavedClipboard::NonTextOrEmpty => {
-                tracing::debug!("Clipboard had non-text/empty content, skipping restore");
-            }
-            SavedClipboard::NotSaved => {
-                tracing::debug!("No saved clipboard state, skipping restore");
-            }
-        }
-        Ok(())
-    }
-
-    /// Читает текущее текстовое содержимое clipboard.
-    ///
-    /// - Текст доступен -> `Ok(Some(text))`
-    /// - Нет текста / non-text содержимое -> `Ok(None)`
-    /// - Прочие ошибки (occupied, system) -> `Err`
-    #[allow(dead_code)] // utility for future use (e.g. debug/testing)
-    pub fn read(&mut self) -> super::Result<Option<String>> {
-        match self.clipboard.get_text() {
-            Ok(text) => Ok(Some(text)),
-            Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(e) => Err(super::PasteError::ClipboardUnavailable(e.to_string())),
+impl OwnerWindow {
+    fn new() -> Option<Self> {
+        // SAFETY: системный класс, строка завершается нулём, окно только для сообщений.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            None
+        } else {
+            Some(Self(hwnd))
         }
     }
 
-    /// Читает текст из clipboard с retry при `ClipboardOccupied`.
-    fn get_text_with_retry(&mut self) -> std::result::Result<String, arboard::Error> {
-        let mut last_err = arboard::Error::ContentNotAvailable;
-        for attempt in 0..=CLIPBOARD_RETRY_COUNT {
-            match self.clipboard.get_text() {
-                Ok(text) => return Ok(text),
-                Err(arboard::Error::ClipboardOccupied) if attempt < CLIPBOARD_RETRY_COUNT => {
-                    tracing::debug!(
-                        "Clipboard occupied, retry {}/{}",
-                        attempt + 1,
-                        CLIPBOARD_RETRY_COUNT,
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        CLIPBOARD_RETRY_DELAY_MS * (attempt as u64 + 1),
-                    ));
-                    last_err = arboard::Error::ClipboardOccupied;
-                }
-                Err(e) => return Err(e),
-            }
+    fn open(&self) -> Option<Open<'_>> {
+        // SAFETY: заимствование удерживает окно до закрытия буфера.
+        if unsafe { OpenClipboard(self.0) } == 0 {
+            None
+        } else {
+            Some(Open { owner: self })
         }
-        Err(last_err)
+    }
+}
+
+impl Drop for OwnerWindow {
+    fn drop(&mut self) {
+        // SAFETY: HWND принадлежит нам, тип не Send и остаётся на создавшем его потоке.
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+struct Open<'a> {
+    owner: &'a OwnerWindow,
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        // SAFETY: создаётся только после успешного OpenClipboard.
+        unsafe { CloseClipboard() };
+    }
+}
+
+impl LockedClipboard for Open<'_> {
+    type Data = Block;
+
+    fn version(&self) -> Option<NonZeroU32> {
+        NonZeroU32::new(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    fn owns_data(&self) -> bool {
+        unsafe { GetClipboardOwner() == self.owner.0 }
+    }
+
+    fn next_format(&self, after: u16) -> Option<u16> {
+        // SAFETY: буфер открыт. Ноль означает конец списка только при ERROR_SUCCESS.
+        unsafe {
+            SetLastError(ERROR_SUCCESS);
+            let format = EnumClipboardFormats(after.into());
+            if format == 0 && GetLastError() != ERROR_SUCCESS {
+                return None;
+            }
+            u16::try_from(format).ok()
+        }
+    }
+
+    fn duplicate(&self, format: u16) -> Option<Block> {
+        // SAFETY: только стандартные текстовые HGLOBAL. Чужой дескриптор
+        // действителен до очистки/закрытия буфера. Храним только собственную копию.
+        unsafe {
+            let source = GetClipboardData(format.into());
+            if source.is_null() {
+                return None;
+            }
+            let size = GlobalSize(source);
+            if size == 0 || size > isize::MAX as usize {
+                return None;
+            }
+            let bytes = GlobalLock(source).cast::<u8>();
+            if bytes.is_null() {
+                return None;
+            }
+            let copy = Block::copy(format, bytes, size);
+            SetLastError(ERROR_SUCCESS);
+            if GlobalUnlock(source) == 0 && GetLastError() != ERROR_SUCCESS {
+                return None;
+            }
+            copy
+        }
+    }
+
+    fn clear(&mut self) -> bool {
+        unsafe { EmptyClipboard() != 0 }
+    }
+
+    fn publish(&mut self, data: &mut Block) -> bool {
+        // SAFETY: память перемещаемая и не заблокирована. Только успешный вызов
+        // передаёт владение системе. NULL означал бы отложенный рендеринг.
+        if data.handle.is_null()
+            || unsafe { SetClipboardData(data.format.into(), data.handle) }.is_null()
+        {
+            return false;
+        }
+        data.handle = null_mut();
+        true
+    }
+}
+
+struct Block {
+    format: u16,
+    handle: HGLOBAL,
+}
+
+impl Block {
+    fn unicode(text: &str) -> Option<Self> {
+        if text.contains('\0') {
+            return None;
+        }
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: вектор жив до окончания копирования, включая завершающий ноль.
+        unsafe {
+            Self::copy(
+                CF_UNICODETEXT,
+                units.as_ptr().cast(),
+                std::mem::size_of_val(units.as_slice()),
+            )
+        }
+    }
+
+    /// SAFETY: src должен быть доступен для копирования size байт.
+    unsafe fn copy(format: u16, src: *const u8, size: usize) -> Option<Self> {
+        // GHND выделяет перемещаемую обнулённую память. Копируем байты
+        // без интерпретации чужих данных и без поиска нуля за границами блока.
+        unsafe {
+            let handle = GlobalAlloc(GHND, size);
+            if handle.is_null() {
+                return None;
+            }
+            let block = Self { format, handle };
+            let dst = GlobalLock(handle).cast::<u8>();
+            if dst.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(src, dst, size);
+            SetLastError(ERROR_SUCCESS);
+            // У выделенного нами блока была ровно одна блокировка.
+            if GlobalUnlock(handle) != 0 || GetLastError() != ERROR_SUCCESS {
+                return None;
+            }
+            Some(block)
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: остались только блоки, которые не перешли во владение Windows.
+            unsafe { GlobalFree(self.handle) };
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serial_test::serial;
-
     use super::*;
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP};
 
-    /// Guard, который сохраняет текущее текстовое содержимое clipboard
-    /// при создании и восстанавливает в `Drop`. Минимизирует влияние тестов
-    /// на реальный буфер обмена пользователя.
-    struct ClipboardTestGuard {
-        original: Option<String>,
+    type Entry = (u16, &'static str);
+    const ORIGINAL: Entry = (CF_UNICODETEXT, "Пример");
+    const DICTATION: Entry = (CF_UNICODETEXT, "Диктовка");
+
+    #[derive(Default)]
+    struct Fake {
+        entries: Vec<Entry>,
+        sequence: u32,
+        owned: bool,
+        enumeration_failed: bool,
+        unreadable: Option<u16>,
+        clear_failed: bool,
+        failed_writes: usize,
     }
 
-    impl ClipboardTestGuard {
-        fn new() -> Self {
-            let original = Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
-            Self { original }
-        }
-    }
-
-    impl Drop for ClipboardTestGuard {
-        fn drop(&mut self) {
-            if let Some(ref text) = self.original {
-                if let Ok(mut c) = Clipboard::new() {
-                    let _ = c.set_text(text);
-                }
+    impl Fake {
+        fn new(entries: Vec<Entry>) -> Self {
+            Self {
+                entries,
+                sequence: 1,
+                ..Self::default()
             }
         }
     }
 
-    #[test]
-    #[serial]
-    fn new_should_create_clipboard_manager() {
-        // Given / When
-        let result = ClipboardManager::new();
+    impl LockedClipboard for Fake {
+        type Data = Entry;
 
-        // Then
-        assert!(result.is_ok());
+        fn version(&self) -> Option<NonZeroU32> {
+            NonZeroU32::new(self.sequence)
+        }
+
+        fn owns_data(&self) -> bool {
+            self.owned
+        }
+
+        fn next_format(&self, after: u16) -> Option<u16> {
+            if self.enumeration_failed {
+                return None;
+            }
+            let index = if after == 0 {
+                0
+            } else {
+                self.entries.iter().position(|&(id, _)| id == after)? + 1
+            };
+            Some(self.entries.get(index).map_or(0, |entry| entry.0))
+        }
+
+        fn duplicate(&self, format: u16) -> Option<Entry> {
+            if self.unreadable == Some(format) {
+                return None;
+            }
+            self.entries.iter().copied().find(|&(id, _)| id == format)
+        }
+
+        fn clear(&mut self) -> bool {
+            if self.clear_failed {
+                return false;
+            }
+            self.sequence += 1;
+            self.owned = true;
+            self.entries.clear();
+            true
+        }
+
+        fn publish(&mut self, data: &mut Entry) -> bool {
+            if self.failed_writes != 0 {
+                self.failed_writes -= 1;
+                return false;
+            }
+            self.sequence += 1;
+            self.entries.push(*data);
+            true
+        }
     }
 
     #[test]
-    #[serial]
-    fn write_should_set_text_in_clipboard() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-
-        // When
-        let result = manager.write("test text");
-
-        // Then
-        assert!(result.is_ok());
-        let content = manager.read().unwrap();
-        assert_eq!(content, Some("test text".to_string()));
+    fn restores_empty_clipboard_and_all_plain_text_formats() {
+        for original in [
+            vec![],
+            vec![ORIGINAL],
+            vec![
+                ORIGINAL,
+                (CF_TEXT, "ansi"),
+                (CF_OEMTEXT, "oem"),
+                (CF_LOCALE, "ru"),
+            ],
+        ] {
+            let mut clipboard = Fake::new(original.clone());
+            let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(clipboard.entries, [DICTATION]);
+            let version = clipboard.version().unwrap();
+            assert!(restore_locked(&mut clipboard, version, &mut saved).unwrap());
+            assert_eq!(clipboard.entries, original);
+            assert!(!restore_locked(&mut clipboard, version, &mut saved).unwrap());
+        }
     }
 
     #[test]
-    #[serial]
-    fn save_and_restore_should_preserve_clipboard_content() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-        manager.write("original content").unwrap();
-
-        // When
-        manager.save().unwrap();
-        manager.write("temporary text").unwrap();
-        manager.restore().unwrap();
-
-        // Then
-        let content = manager.read().unwrap();
-        assert_eq!(content, Some("original content".to_string()));
+    fn refuses_unsupported_and_mixed_formats_before_mutation() {
+        for entries in [
+            vec![(CF_DIB, "image")],
+            vec![(CF_HDROP, "files")],
+            vec![ORIGINAL, (0xc001, "html")],
+            vec![(CF_LOCALE, "locale only")],
+        ] {
+            let mut clipboard = Fake::new(entries.clone());
+            assert!(write_locked(&mut clipboard, DICTATION, || true)
+                .unwrap()
+                .is_none());
+            assert_eq!(clipboard.entries, entries);
+            assert_eq!(clipboard.sequence, 1);
+        }
     }
 
     #[test]
-    #[serial]
-    fn restore_without_save_should_be_noop() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-        manager.write("existing text").unwrap();
-
-        // When - restore without prior save should NOT touch clipboard
-        manager.restore().unwrap();
-
-        // Then - clipboard should still contain the text
-        let content = manager.read().unwrap();
-        assert_eq!(content, Some("existing text".to_string()));
+    fn enumeration_failure_is_not_an_empty_clipboard() {
+        let mut clipboard = Fake::new(vec![ORIGINAL]);
+        clipboard.enumeration_failed = true;
+        assert!(write_locked(&mut clipboard, DICTATION, || true)
+            .unwrap()
+            .is_none());
+        assert_eq!(clipboard.entries, [ORIGINAL]);
     }
 
     #[test]
-    #[serial]
-    fn save_should_handle_empty_clipboard() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-        manager.clipboard.clear().ok();
-
-        // When
-        let result = manager.save();
-
-        // Then
-        assert!(result.is_ok());
+    fn incomplete_snapshot_cannot_be_overwritten() {
+        let entries = vec![ORIGINAL, (CF_TEXT, "ansi")];
+        let mut clipboard = Fake::new(entries.clone());
+        clipboard.unreadable = Some(CF_TEXT);
+        assert!(write_locked(&mut clipboard, DICTATION, || true)
+            .unwrap()
+            .is_none());
+        assert_eq!(clipboard.entries, entries);
+        assert_eq!(clipboard.sequence, 1);
     }
 
     #[test]
-    #[serial]
-    fn read_should_return_none_when_no_text() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-        manager.clipboard.clear().ok();
-
-        // When
-        let result = manager.read().unwrap();
-
-        // Then
-        let is_empty = result.is_none() || result.as_deref() == Some("");
-        assert!(is_empty);
+    fn cancellation_and_clear_error_leave_the_original_untouched() {
+        let mut clipboard = Fake::new(vec![ORIGINAL]);
+        assert!(write_locked(&mut clipboard, DICTATION, || false)
+            .unwrap()
+            .is_none());
+        clipboard.clear_failed = true;
+        assert!(write_locked(&mut clipboard, DICTATION, || true)
+            .unwrap()
+            .is_none());
+        assert_eq!(clipboard.entries, [ORIGINAL]);
+        assert_eq!(clipboard.sequence, 1);
     }
 
     #[test]
-    #[serial]
-    fn write_and_read_roundtrip_with_unicode() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-        let unicode_text = "Привет мир! Hello World! 你好世界!";
-
-        // When
-        manager.write(unicode_text).unwrap();
-        let result = manager.read().unwrap();
-
-        // Then
-        assert_eq!(result, Some(unicode_text.to_string()));
+    fn failed_write_after_clear_rolls_back_the_snapshot() {
+        let mut clipboard = Fake::new(vec![ORIGINAL]);
+        clipboard.failed_writes = 1;
+        assert!(write_locked(&mut clipboard, DICTATION, || true)
+            .unwrap()
+            .is_none());
+        assert_eq!(clipboard.entries, [ORIGINAL]);
+        assert_eq!(clipboard.failed_writes, 0);
     }
 
     #[test]
-    #[serial]
-    fn save_restore_cycle_should_be_repeatable() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-
-        // When - first cycle
-        manager.write("first").unwrap();
-        manager.save().unwrap();
-        manager.write("temp1").unwrap();
-        manager.restore().unwrap();
-        let after_first = manager.read().unwrap();
-
-        // When - second cycle
-        manager.write("second").unwrap();
-        manager.save().unwrap();
-        manager.write("temp2").unwrap();
-        manager.restore().unwrap();
-        let after_second = manager.read().unwrap();
-
-        // Then
-        assert_eq!(after_first, Some("first".to_string()));
-        assert_eq!(after_second, Some("second".to_string()));
+    fn failed_write_and_failed_rollback_should_report_the_loss() {
+        let mut clipboard = Fake::new(vec![ORIGINAL]);
+        clipboard.failed_writes = 3;
+        assert!(write_locked(&mut clipboard, DICTATION, || true).is_err());
+        assert_eq!(clipboard.failed_writes, 0);
     }
 
     #[test]
-    #[serial]
-    fn restore_with_non_text_save_should_not_clear_clipboard() {
-        // Given
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-        // Симулируем ситуацию, когда save нашел не-текстовое содержимое
-        manager.clipboard.clear().ok();
-        manager.save().unwrap(); // saved = NonTextOrEmpty
-
-        // Записываем текст (как это делает paste pipeline)
-        manager.write("pasted text").unwrap();
-
-        // When - restore после NonTextOrEmpty save должен быть no-op
-        manager.restore().unwrap();
-
-        // Then - "pasted text" все еще в clipboard (не очищен)
-        let content = manager.read().unwrap();
-        assert_eq!(content, Some("pasted text".to_string()));
+    fn unknown_version_allows_neither_write_nor_restore() {
+        let mut clipboard = Fake::new(vec![ORIGINAL]);
+        clipboard.sequence = 0;
+        assert!(write_locked(&mut clipboard, DICTATION, || true)
+            .unwrap()
+            .is_none());
+        assert_eq!(clipboard.entries, [ORIGINAL]);
+        clipboard.sequence = 1;
+        let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+            .unwrap()
+            .unwrap();
+        let version = clipboard.version().unwrap();
+        clipboard.sequence = 0;
+        assert!(restore_locked(&mut clipboard, version, &mut saved).is_err());
+        assert_eq!(clipboard.entries, [DICTATION]);
     }
 
     #[test]
-    #[serial]
-    fn paste_contract_save_write_restore_should_preserve_original_content() {
-        // Given: до запуска paste pipeline clipboard содержит исходный текст пользователя.
-        // Контракт paste_text: save -> write(диктованный текст) -> [симуляция вставки] -> restore.
-        // После pipeline clipboard должен содержать ИСХОДНЫЙ текст, не диктованный.
-        let _guard = ClipboardTestGuard::new();
-        let mut manager = ClipboardManager::new().unwrap();
-        manager.write("user's important data").unwrap();
+    fn changed_owner_or_sequence_protects_even_an_identical_copy() {
+        for (same_owner, changed, entry) in [
+            (false, false, DICTATION),
+            (true, true, DICTATION),
+            (false, true, (CF_HDROP, "new files")),
+        ] {
+            let mut clipboard = Fake::new(vec![ORIGINAL]);
+            let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+                .unwrap()
+                .unwrap();
+            let version = clipboard.version().unwrap();
+            clipboard.entries = vec![entry];
+            clipboard.owned = same_owner;
+            clipboard.sequence += u32::from(changed);
+            assert!(!restore_locked(&mut clipboard, version, &mut saved).unwrap());
+            assert_eq!(clipboard.entries, [entry]);
+        }
+    }
 
-        // When: симуляция последовательности save -> write -> restore из paste_text
-        manager.save().unwrap();
-        manager.write("dictated text from STT").unwrap();
-
-        // Проверяем: диктованный текст в clipboard до restore
-        let mid_state = manager.read().unwrap();
-        assert_eq!(mid_state, Some("dictated text from STT".to_string()));
-
-        manager.restore().unwrap();
-
-        // Then: исходный текст восстановлен
-        let final_content = manager.read().unwrap();
-        assert_eq!(final_content, Some("user's important data".to_string()));
+    #[test]
+    fn failure_to_restore_is_reported_and_other_formats_are_attempted() {
+        let mut clipboard = Fake::new(vec![ORIGINAL, (CF_TEXT, "ansi")]);
+        let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+            .unwrap()
+            .unwrap();
+        let version = clipboard.version().unwrap();
+        clipboard.failed_writes = 2;
+        assert!(restore_locked(&mut clipboard, version, &mut saved).is_err());
+        assert_eq!(clipboard.entries, [(CF_TEXT, "ansi")]);
     }
 }

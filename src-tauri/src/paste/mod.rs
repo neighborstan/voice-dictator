@@ -1,98 +1,225 @@
-pub mod clipboard;
-pub mod input;
+#[cfg(windows)]
+mod clipboard;
+#[cfg(test)]
+mod delivery_tests;
+#[cfg(windows)]
+mod focus;
+#[cfg(windows)]
+mod input;
 
-use std::thread;
+use std::sync::Mutex;
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
-pub use self::clipboard::ClipboardManager;
-
-/// Задержка перед симуляцией Ctrl+V (мс).
-///
-/// Дает Windows время на распространение clipboard-изменений
-/// и стабилизацию фокуса окна.
+// Короткие паузы для распространения обновления и чтения буфера редактором.
+#[cfg(any(windows, test))]
 const PRE_PASTE_DELAY_MS: u64 = 150;
-
-/// Задержка перед восстановлением clipboard (мс).
-///
-/// Дает приложению-получателю время обработать Ctrl+V.
+#[cfg(any(windows, test))]
 const RESTORE_DELAY_MS: u64 = 500;
 
-/// Ошибки модуля вставки текста.
 #[derive(Debug, thiserror::Error)]
+#[cfg(any(windows, test))]
 pub enum PasteError {
     #[error("clipboard unavailable: {0}")]
     ClipboardUnavailable(String),
-
     #[error("clipboard write failed: {0}")]
     ClipboardWrite(String),
-
     #[error("input simulation failed: {0}")]
     InputSimulation(String),
 }
 
+#[cfg(any(windows, test))]
 pub type Result<T> = std::result::Result<T, PasteError>;
 
-/// Результат операции вставки.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PasteStatus {
-    /// Текст вставлен через Ctrl+V/Cmd+V, clipboard восстановлен.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) enum PasteStatus {
+    /// Команда отправлена. Подтверждения от редактора нет.
     Pasted,
-    /// Текст записан в clipboard, но симуляция клавиш не удалась.
-    /// Пользователь должен вставить вручную (Ctrl+V).
     ClipboardOnly,
-    /// Clipboard недоступен, текст нужно показать в окне результата.
     ResultWindow,
+    Cancelled,
+    RestoreFailed {
+        needs_result: bool,
+    },
 }
 
-/// Вставляет текст в активное поле ввода.
-///
-/// Pipeline:
-/// 1. Сохранить текущее содержимое clipboard
-/// 2. Записать текст в clipboard
-/// 3. Симулировать Ctrl+V / Cmd+V
-/// 4. Подождать пока приложение обработает вставку
-/// 5. Восстановить содержимое clipboard
-///
-/// При ошибке симуляции клавиш (Wayland, отсутствие permissions):
-/// текст остается в clipboard, возвращается `ClipboardOnly`.
-///
-/// При ошибке clipboard: возвращается `ResultWindow`.
-pub fn paste_text(text: &str) -> PasteStatus {
-    tracing::info!("Starting paste pipeline ({} chars)", text.len());
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Preparing,
+    Cancelled,
+    Committed,
+}
 
-    let mut manager = match ClipboardManager::new() {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!("Clipboard unavailable: {e}, falling back to ResultWindow");
-            return PasteStatus::ResultWindow;
+/// Отмена и начало ввода соревнуются за один переход. Блокировка
+/// не удерживается во время работы с ОС, задержек или обновления трея.
+#[derive(Default)]
+pub(crate) struct DeliveryGate(Mutex<Phase>);
+
+impl DeliveryGate {
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().expect("delivery gate poisoned");
+        if *state == Phase::Preparing {
+            *state = Phase::Cancelled;
+        }
+    }
+
+    pub(crate) fn can_cancel(&self) -> bool {
+        *self.0.lock().expect("delivery gate poisoned") == Phase::Preparing
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        *self.0.lock().expect("delivery gate poisoned") == Phase::Cancelled
+    }
+
+    // Необратимый этап может начаться с первого нажатия или показа Result.
+    pub(crate) fn commit(&self) -> bool {
+        let mut state = self.0.lock().expect("delivery gate poisoned");
+        if *state == Phase::Cancelled {
+            return false;
+        }
+        *state = Phase::Committed;
+        true
+    }
+}
+
+/// Снимок получателя на момент запуска. При отсутствии надёжного
+/// адаптера на платформе показываем текст только в собственном окне.
+pub(crate) struct Target {
+    #[cfg(windows)]
+    field: Option<focus::Target>,
+}
+
+impl Target {
+    pub(crate) fn capture() -> Self {
+        Self {
+            #[cfg(windows)]
+            field: focus::Target::capture(),
+        }
+    }
+}
+
+pub(crate) fn paste_text(
+    text: &str,
+    target: &Target,
+    gate: &DeliveryGate,
+    on_input: impl FnOnce(),
+) -> PasteStatus {
+    #[cfg(windows)]
+    if let Some(field) = &target.field {
+        return deliver(text, field, gate, on_input);
+    }
+    #[cfg(not(windows))]
+    let _ = (text, target, on_input);
+    fallback(gate)
+}
+
+fn fallback(gate: &DeliveryGate) -> PasteStatus {
+    if gate.cancelled() {
+        PasteStatus::Cancelled
+    } else {
+        PasteStatus::ResultWindow
+    }
+}
+
+#[cfg(any(windows, test))]
+trait Desktop {
+    type Lease;
+    fn focused(&self) -> bool;
+    fn write(&self, text: &str, can_write: impl FnOnce() -> bool) -> Result<Option<Self::Lease>>;
+    fn owns(&self, lease: &Self::Lease) -> bool;
+    fn restore(&self, lease: &mut Self::Lease) -> Result<bool>;
+    fn send(&self, begin: impl FnOnce() -> bool, still_safe: impl FnOnce() -> bool)
+        -> Result<bool>;
+    fn wait(&self, duration: Duration);
+}
+
+#[cfg(windows)]
+impl Desktop for focus::Target {
+    type Lease = clipboard::ClipboardLease;
+
+    fn focused(&self) -> bool {
+        self.is_current()
+    }
+
+    fn write(&self, text: &str, can_write: impl FnOnce() -> bool) -> Result<Option<Self::Lease>> {
+        Self::Lease::try_write(text, can_write)
+    }
+
+    fn owns(&self, lease: &Self::Lease) -> bool {
+        lease.is_current()
+    }
+
+    fn restore(&self, lease: &mut Self::Lease) -> Result<bool> {
+        lease.restore()
+    }
+
+    fn send(
+        &self,
+        begin: impl FnOnce() -> bool,
+        still_safe: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        input::simulate_paste(begin, still_safe)
+    }
+
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn deliver(
+    text: &str,
+    desktop: &impl Desktop,
+    gate: &DeliveryGate,
+    on_input: impl FnOnce(),
+) -> PasteStatus {
+    if !gate.can_cancel() || !desktop.focused() {
+        return fallback(gate);
+    }
+    let mut lease = match desktop.write(text, || desktop.focused() && gate.can_cancel()) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return fallback(gate),
+        Err(_) => return PasteStatus::RestoreFailed { needs_result: true },
+    };
+
+    desktop.wait(Duration::from_millis(PRE_PASTE_DELAY_MS));
+    let safe = || desktop.focused() && desktop.owns(&lease);
+    let status = if gate.cancelled() {
+        PasteStatus::Cancelled
+    } else {
+        let sent = desktop.send(
+            || {
+                if !safe() || !gate.commit() {
+                    return false;
+                }
+                on_input();
+                true
+            },
+            safe,
+        );
+        match sent {
+            Ok(true) => {
+                desktop.wait(Duration::from_millis(RESTORE_DELAY_MS));
+                PasteStatus::Pasted
+            }
+            Ok(false) => fallback(gate),
+            // При отказе имитации текст доступен для ручной вставки, только
+            // если пользователь не успел скопировать что-то другое.
+            Err(_) if desktop.owns(&lease) && gate.commit() => return PasteStatus::ClipboardOnly,
+            Err(_) => fallback(gate),
         }
     };
 
-    if let Err(e) = manager.save() {
-        tracing::warn!("Failed to save clipboard: {e}, continuing without restore");
+    // Проверка версии и возврат старого содержимого выполняются за одно
+    // открытие буфера. Новое копирование, включая ту же строку, приоритетно.
+    if desktop.restore(&mut lease).is_err() {
+        return PasteStatus::RestoreFailed {
+            needs_result: status == PasteStatus::ResultWindow,
+        };
     }
-
-    if let Err(e) = manager.write(text) {
-        tracing::warn!("Failed to write to clipboard: {e}, falling back to ResultWindow");
-        return PasteStatus::ResultWindow;
-    }
-
-    // Let clipboard changes propagate and window focus stabilize
-    thread::sleep(Duration::from_millis(PRE_PASTE_DELAY_MS));
-
-    if let Err(e) = input::simulate_paste() {
-        tracing::warn!("Key simulation failed: {e}, text is in clipboard (ClipboardOnly mode)");
-        return PasteStatus::ClipboardOnly;
-    }
-
-    thread::sleep(Duration::from_millis(RESTORE_DELAY_MS));
-
-    if let Err(e) = manager.restore() {
-        tracing::warn!("Failed to restore clipboard: {e} (text was pasted successfully)");
-    }
-
-    tracing::info!("Paste completed successfully");
-    PasteStatus::Pasted
+    status
 }
 
 #[cfg(test)]

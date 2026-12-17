@@ -57,7 +57,10 @@ impl Drop for ModifierGuard<'_> {
 /// Использует enigo для программного нажатия клавиш.
 /// На macOS вместо Control используется Meta (Command).
 /// Модификатор гарантированно отпускается даже при ошибках (через guard).
-pub fn simulate_paste() -> super::Result<()> {
+pub(super) fn simulate_paste(
+    begin: impl FnOnce() -> bool,
+    still_safe: impl FnOnce() -> bool,
+) -> super::Result<bool> {
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| super::PasteError::InputSimulation(e.to_string()))?;
 
@@ -66,9 +69,17 @@ pub fn simulate_paste() -> super::Result<()> {
 
     let mut guard = ModifierGuard::new(&mut enigo, modifier);
 
+    if !begin() {
+        return Ok(false);
+    }
     guard.press()?;
     thread::sleep(Duration::from_millis(KEY_DELAY_MS));
 
+    // После Ctrl фокус или буфер могли измениться. В таком случае
+    // освобождаем модификатор без нажатия V.
+    if !still_safe() {
+        return Ok(false);
+    }
     guard
         .enigo
         .key(paste_v_key(), Direction::Click)
@@ -78,7 +89,7 @@ pub fn simulate_paste() -> super::Result<()> {
     guard.release()?;
 
     tracing::debug!("Paste key simulation completed");
-    Ok(())
+    Ok(true)
 }
 
 /// Возвращает клавишу-модификатор для вставки в зависимости от ОС.
