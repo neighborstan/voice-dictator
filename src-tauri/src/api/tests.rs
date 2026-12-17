@@ -6,6 +6,125 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TEST_KEY: &str = "TEST-PRIVATE-KEY";
 
+async fn rejection(status: u16, body: String, retry_after: Option<&str>) -> ApiError {
+    let server = MockServer::start().await;
+    let mut response = ResponseTemplate::new(status).set_body_string(body);
+    if let Some(value) = retry_after {
+        response = response.append_header("Retry-After", value);
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = ApiClient::new(&server.uri(), TEST_KEY, KEY_CHECK_TIMEOUT).unwrap();
+    let error = client
+        .enhance::<serde_json::Value>(&serde_json::json!({}), KEY_CHECK_TIMEOUT)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains(&format!("HTTP {status}")));
+    assert!(message.len() <= 85);
+    assert!(!message.contains(['&', '\r', '\n']));
+    assert!(!format!("{message} {error:?}").contains("TEST-"));
+    error
+}
+
+fn error_body(code: Option<&str>, kind: Option<&str>) -> String {
+    serde_json::json!({
+        "error": {
+            "code": code,
+            "type": kind,
+            "message": format!("{TEST_KEY} credit_balance_exhausted TEST-TRANSCRIPT"),
+            "param": "TEST-PARAM"
+        }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn spending_and_quota_codes_should_override_type_and_retry_after() {
+    for (code, expected) in [
+        ("credit_balance_exhausted", ApiError::CreditBalanceExhausted),
+        (
+            "organization_spend_limit_exceeded",
+            ApiError::OrganizationSpendLimit,
+        ),
+        ("project_spend_limit_exceeded", ApiError::ProjectSpendLimit),
+        ("api_key_spend_limit_exceeded", ApiError::ApiKeySpendLimit),
+        (
+            "organization_usage_limit_exceeded",
+            ApiError::OrganizationUsageLimit,
+        ),
+        ("billing_hard_limit_reached", ApiError::BillingHardLimit),
+        ("insufficient_quota", ApiError::InsufficientQuota),
+    ] {
+        let body = error_body(Some(code), Some("insufficient_quota"));
+        let error = rejection(429, body, Some("2")).await;
+        assert_eq!(error, expected);
+        assert_eq!(
+            error.to_string().contains("credits exhausted"),
+            code == "credit_balance_exhausted"
+        );
+    }
+    let body = error_body(None, Some("insufficient_quota"));
+    assert_eq!(
+        rejection(429, body, Some("2")).await,
+        ApiError::InsufficientQuota
+    );
+}
+
+#[tokio::test]
+async fn temporary_limits_should_use_a_bounded_delay() {
+    for (code, kind, header, retry_after_sec) in [
+        (Some("rate_limit_exceeded"), Some("requests"), None, 5),
+        (Some("slow_down"), None, Some("99"), 60),
+        (None, Some("rate_limit_error"), Some("0"), 1),
+        (Some("TEST-UNKNOWN"), Some("rate_limit_error"), None, 5),
+        (None, None, Some("3"), 3),
+    ] {
+        assert_eq!(
+            rejection(429, error_body(code, kind), header).await,
+            ApiError::RateLimited { retry_after_sec }
+        );
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_or_malformed_limits_should_not_claim_an_empty_balance_or_retry() {
+    let valid = error_body(Some("credit_balance_exhausted"), None);
+    for body in [
+        error_body(Some("TEST-UNKNOWN"), Some("TEST-TYPE")),
+        error_body(None, None),
+        format!("{{\"code\":\"credit_balance_exhausted\",\"message\":\"{TEST_KEY}\"}}"),
+        format!("<html>{TEST_KEY}</html>"),
+        format!("{valid}{}", " ".repeat(MAX_ERROR_BYTES)),
+        format!("{valid}{{"),
+    ] {
+        let error = rejection(429, body, Some("TEST-BAD-HEADER")).await;
+        assert_eq!(error, ApiError::Http { status: 429 });
+        assert!(error.to_string().contains("Check credits and limits"));
+    }
+}
+
+#[tokio::test]
+async fn model_errors_should_match_the_observed_status_and_known_code() {
+    for (status, code, expected) in [
+        (404, "model_not_found", ApiError::ModelUnavailable),
+        (400, "unsupported_parameter", ApiError::UnsupportedParameter),
+        (400, "unsupported_value", ApiError::UnsupportedParameter),
+        (400, "model_not_found", ApiError::Http { status: 400 }),
+        (401, "credit_balance_exhausted", ApiError::AuthFailed),
+        (403, "model_not_found", ApiError::Http { status: 403 }),
+        (404, "TEST-UNKNOWN", ApiError::Http { status: 404 }),
+        (500, "insufficient_quota", ApiError::Http { status: 500 }),
+    ] {
+        let body = error_body(Some(code), Some("TEST-TYPE"));
+        assert_eq!(rejection(status, body, Some("2")).await, expected);
+    }
+}
+
 #[test]
 fn destination_should_be_canonical_or_rejected_before_authorization() {
     for trusted in [

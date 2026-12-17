@@ -302,6 +302,8 @@ mod tests {
             recording_mode: RecordingMode::PushToTalk,
             max_recording_duration_sec: 90,
             language: "ru".into(),
+            stt_model: "gpt-4o-mini-transcribe".into(),
+            enhance_model: "gpt-5-mini".into(),
             ..Default::default()
         };
         let mut input = json!(expected);

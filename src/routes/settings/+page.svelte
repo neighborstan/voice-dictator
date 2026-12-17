@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import "../controls.css";
 
   interface AppConfig {
@@ -27,6 +29,17 @@
   }
 
   type ApiKeyStatus = "idle" | "checking" | "valid" | "invalid" | "error";
+  type StoredKey =
+    | { state: "missing" | "checking" | "accepted" | "rejected" }
+    | { state: "unverified"; message: string };
+  const accountPages = {
+    billing: { label: "Open API billing", url: "https://platform.openai.com/settings/organization/billing" },
+    limits: { label: "View API limits", url: "https://platform.openai.com/settings/organization/limits" },
+    keys: { label: "Manage API keys", url: "https://platform.openai.com/settings/organization/api-keys" },
+    project: { label: "Open project settings", url: "https://platform.openai.com/settings/" },
+  };
+  type Issue = { title: string; detail: string; action: keyof typeof accountPages | null };
+  type Feedback = { key: StoredKey; issue: Issue | null };
   type Operation = "save" | "reset" | "key";
 
   let config = $state<AppConfig | null>(null);
@@ -35,20 +48,58 @@
   let settingsError = $state("");
   let settingsMessage = $state("");
   let invalidField = $state("");
-  let hasApiKey = $state(false);
+  let storedKey = $state<StoredKey>({ state: "checking" });
+  let hasApiKey = $derived(storedKey.state !== "missing");
+  let issue = $state<Issue | null>(null);
+  let pageError = $state("");
+  let feedbackRevision = 0;
   let apiKeyInput = $state("");
   let editingApiKey = $state(false);
   let apiKeyStatus = $state<ApiKeyStatus>("idle");
   let apiKeyError = $state("");
   let validationRevision = 0;
-  let keySaved = $state(false);
   let isOnboarding = $state(false);
   let loading = $state(true);
 
-  onMount(async () => {
+  // Обновление статуса не меняет черновик настроек и проверку вводимого ключа.
+  async function refreshFeedback() {
+    const revision = ++feedbackRevision;
+    try {
+      const feedback = await invoke<Feedback>("get_feedback");
+      if (revision !== feedbackRevision) return;
+      storedKey = feedback.key;
+      issue = feedback.issue;
+      pageError = "";
+    } catch {
+      if (revision !== feedbackRevision) return;
+      storedKey = { state: "unverified", message: "Could not read the key status. Try again." };
+    }
+  }
+
+  onMount(() => {
+    const subscription = listen("feedback-changed", () => void refreshFeedback()).catch(() => null);
+    window.addEventListener("focus", refreshFeedback);
+    void loadSettings(subscription);
+    return () => {
+      window.removeEventListener("focus", refreshFeedback);
+      feedbackRevision++;
+      void subscription.then((unlisten) => unlisten?.());
+    };
+  });
+
+  // Если событие потеряно, повторно читаем только локальное состояние.
+  // Через этот обработчик сетевых запросов нет.
+  $effect(() => {
+    if (loading || storedKey.state !== "checking") return;
+    const timer = setTimeout(() => void refreshFeedback(), 1500);
+    return () => clearTimeout(timer);
+  });
+
+  async function loadSettings(subscription: Promise<unknown>) {
     try {
       const applied = await invoke<AppConfig>("get_config");
-      hasApiKey = await invoke<boolean>("get_has_api_key");
+      await subscription;
+      await refreshFeedback();
       useAppliedConfig(applied);
       editingApiKey = !hasApiKey;
       isOnboarding =
@@ -58,7 +109,28 @@
     } finally {
       loading = false;
     }
-  });
+  }
+
+  async function checkStoredKey() {
+    if (pending || storedKey.state === "checking") return;
+    storedKey = { state: "checking" };
+    try {
+      await invoke("recheck_api_key");
+      await refreshFeedback();
+    } catch {
+      storedKey = { state: "unverified", message: "Could not start the check. Try again." };
+    }
+  }
+
+  async function openAccountPage(action: keyof typeof accountPages) {
+    const page = accountPages[action];
+    pageError = "";
+    try {
+      await openUrl(page.url);
+    } catch {
+      pageError = `Open this page in your browser: ${page.url}`;
+    }
+  }
 
   function useAppliedConfig(applied: AppConfig) {
     appliedHotkey = applied.hotkey;
@@ -100,11 +172,10 @@
     resetKeyCheck();
     try {
       await invoke("save_api_key", { key });
-      hasApiKey = true;
+      await refreshFeedback();
       editingApiKey = false;
       apiKeyInput = "";
       isOnboarding = false;
-      keySaved = true;
     } catch {
       apiKeyStatus = "error";
       apiKeyError = "Could not save your API key. Check your system keychain and try again.";
@@ -118,7 +189,7 @@
     if (pending) return;
     editingApiKey = editing;
     apiKeyInput = "";
-    keySaved = false;
+    pageError = "";
     resetKeyCheck();
     void focusControl(editing ? "api-key" : "change-key");
   }
@@ -199,17 +270,50 @@
         <h1>Settings</h1>
       {/if}
 
+      {#if issue}
+        <div class="dictation-issue status-error" role="alert">
+          <strong>{issue.title}</strong>
+          <p>{issue.detail}</p>
+          {#if issue.action}
+            {@const action = issue.action}
+            <button type="button" class="btn btn-small" onclick={() => openAccountPage(action)}>
+              {accountPages[action].label} ↗
+            </button>
+          {/if}
+        </div>
+      {/if}
+
       <fieldset class="section" disabled={pending !== null} aria-label="API Key">
         <h2>API Key</h2>
         {#if hasApiKey && !editingApiKey}
           <div class="actions">
-            <span class="badge status-success" role="status">
-              {keySaved ? "API key saved" : "API key is configured"}
+            <span
+              class="badge"
+              class:status-success={storedKey.state === "accepted"}
+              class:status-error={storedKey.state === "rejected" || storedKey.state === "unverified"}
+              role="status"
+            >
+              {#if storedKey.state === "accepted"}API key verified
+              {:else if storedKey.state === "checking"}Checking API key…
+              {:else if storedKey.state === "rejected"}API key rejected
+              {:else}Could not verify key{/if}
             </span>
             <button id="change-key" class="btn btn-small" onclick={() => editKey(true)}>
-              Change
+              {storedKey.state === "rejected" ? "Replace key" : "Change"}
+            </button>
+            <button class="btn btn-small" onclick={checkStoredKey} disabled={storedKey.state === "checking"}>
+              Check again
             </button>
           </div>
+          {#if storedKey.state === "rejected"}
+            <p class="status-text status-error" role="alert">
+              Check the saved key or replace it before recording. Revoked keys cannot be used.
+            </p>
+          {:else if storedKey.state === "unverified"}
+            <p class="status-text status-error" role="alert">{storedKey.message}</p>
+          {:else if storedKey.state === "accepted"}
+            <p class="key-hint">Key verification confirms access to the model list. It does not check your balance or access to specific models.</p>
+          {/if}
         {:else}
           <div class="field">
             <label for="api-key">OpenAI API Key</label>
@@ -242,15 +346,19 @@
             {#if hasApiKey}
               <button class="btn btn-small" onclick={() => editKey(false)}>Cancel</button>
             {/if}
+            <button type="button" class="btn btn-small" onclick={() => openAccountPage("keys")}>
+              Manage API keys ↗
+            </button>
           </div>
           {#if apiKeyStatus === "valid"}
-            <p class="status-text status-success" role="status">API key is valid</p>
+            <p class="status-text status-success" role="status">API key verified. This check does not confirm your balance.</p>
           {:else if apiKeyStatus === "invalid"}
             <p class="status-text status-error" role="alert">API key is invalid (HTTP 401)</p>
           {:else if apiKeyStatus === "error"}
             <p class="status-text status-error" role="alert">{apiKeyError}</p>
           {/if}
         {/if}
+        {#if pageError}<p class="status-text status-error" role="alert">{pageError}</p>{/if}
       </fieldset>
 
       <fieldset disabled={pending !== null} oninput={clearFeedback} aria-label="Dictation settings">
@@ -467,6 +575,27 @@
 
   .onboarding-banner p {
     margin: 0;
+  }
+
+  .dictation-issue {
+    padding: 12px 14px;
+    border-left: 3px solid currentColor;
+    border-radius: 6px;
+    margin-bottom: 18px;
+  }
+
+  .dictation-issue p,
+  .key-hint {
+    margin: 6px 0 0;
+    font-size: 13px;
+  }
+
+  .dictation-issue button {
+    margin-top: 10px;
+  }
+
+  .key-hint {
+    color: var(--muted);
   }
 
   fieldset {

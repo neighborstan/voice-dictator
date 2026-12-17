@@ -19,7 +19,7 @@ pub enum RecordingMode {
 
 /// Основная структура конфигурации приложения.
 ///
-/// Хранится в JSON-файле в app config dir. Все дефолты - из ТЗ.
+/// Хранится в JSON-файле в app config dir.
 /// API-ключ хранится отдельно в OS keychain (не здесь).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(dead_code)]
@@ -92,8 +92,8 @@ impl Default for AppConfig {
             hotkey: "Ctrl+Shift+S".to_string(),
             recording_mode: RecordingMode::default(),
             language: "auto".to_string(),
-            stt_model: "gpt-4o-mini-transcribe".to_string(),
-            enhance_model: "gpt-5-mini".to_string(),
+            stt_model: "gpt-transcribe".to_string(),
+            enhance_model: "gpt-6-luna".to_string(),
             enhance_enabled: true,
             vad_auto_stop: true,
             vad_silence_threshold_sec: 10.0,
@@ -224,8 +224,8 @@ mod tests {
         assert_eq!(config.hotkey, "Ctrl+Shift+S");
         assert_eq!(config.recording_mode, RecordingMode::Toggle);
         assert_eq!(config.language, "auto");
-        assert_eq!(config.stt_model, "gpt-4o-mini-transcribe");
-        assert_eq!(config.enhance_model, "gpt-5-mini");
+        assert_eq!(config.stt_model, "gpt-transcribe");
+        assert_eq!(config.enhance_model, "gpt-6-luna");
         assert!(config.enhance_enabled);
         assert!(config.vad_auto_stop);
         assert!((config.vad_silence_threshold_sec - 10.0).abs() < f32::EPSILON);

@@ -5,7 +5,9 @@ use tauri::menu::{MenuBuilder, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::state::{AppEvent, AppState};
+use crate::notifications::DictationIssue;
+use crate::pipeline::PipelineState;
+use crate::state::{AppEvent, AppState, SharedAppState};
 
 const TRAY_ID: &str = "main";
 const ICON_SIZE: u32 = 32;
@@ -20,7 +22,7 @@ static ICON_ERROR: LazyLock<Vec<u8>> = LazyLock::new(|| generate_circle_rgba(255
 pub fn create_tray<R: Runtime>(
     app: &impl Manager<R>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let menu = build_menu(app, AppState::Idle)?;
+    let menu = build_menu(app, AppState::Idle, None)?;
     let icon = icon_for_state(AppState::Idle);
 
     TrayIconBuilder::with_id(TRAY_ID)
@@ -49,20 +51,49 @@ fn try_update_tray<R: Runtime>(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let tray = app.tray_by_id(TRAY_ID).ok_or("tray icon not found")?;
 
-    let menu = build_menu(app, state)?;
-    tray.set_menu(Some(menu))?;
-    tray.set_icon(Some(icon_for_state(state)))?;
-    tray.set_tooltip(Some(tooltip_for_state(state)))?;
+    let issue = idle_issue(state, &app.state::<PipelineState>());
+    let (icon_state, tooltip) = appearance(state, issue.as_ref());
+    tray.set_icon(Some(icon_for_state(icon_state)))?;
+    tray.set_tooltip(Some(tooltip))?;
+    tray.set_menu(Some(build_menu(app, state, issue.as_ref())?))?;
 
     Ok(())
+}
+
+fn idle_issue(state: AppState, pipeline: &PipelineState) -> Option<DictationIssue> {
+    if state == AppState::Idle {
+        pipeline.last_issue()
+    } else {
+        None
+    }
+}
+
+fn appearance(state: AppState, issue: Option<&DictationIssue>) -> (AppState, String) {
+    match (state, issue) {
+        (AppState::Idle, Some(issue)) => (AppState::Error, issue.message()),
+        _ => (state, tooltip_for_state(state).to_owned()),
+    }
 }
 
 /// Формирует контекстное меню трея в зависимости от состояния.
 fn build_menu<R: Runtime>(
     app: &impl Manager<R>,
     state: AppState,
+    issue: Option<&DictationIssue>,
 ) -> std::result::Result<tauri::menu::Menu<R>, Box<dyn std::error::Error>> {
     let mut builder = MenuBuilder::new(app);
+
+    if let Some(issue) = issue {
+        let title = MenuItem::with_id(app, "issue_title", issue.title, false, None::<&str>)?;
+        let detail = MenuItem::with_id(app, "issue_details", &issue.detail, true, None::<&str>)?;
+        let dismiss =
+            MenuItem::with_id(app, "dismiss_issue", "Dismiss Message", true, None::<&str>)?;
+        builder = builder
+            .item(&title)
+            .item(&detail)
+            .item(&dismiss)
+            .separator();
+    }
 
     // Action items (контекстные по состоянию)
     match state {
@@ -122,7 +153,13 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
         "stop_recording" => crate::dispatch_and_update(app, AppEvent::StopRecording),
         "cancel" => crate::dispatch_and_update(app, AppEvent::Cancel),
         "dismiss_error" => crate::dispatch_and_update(app, AppEvent::ErrorAcknowledged),
-        "settings" => {
+        "dismiss_issue" => {
+            if app.state::<SharedAppState>().current_state() == AppState::Idle {
+                crate::pipeline::publish_issue(app, None);
+                update_tray(app, AppState::Idle);
+            }
+        }
+        "settings" | "issue_details" => {
             crate::open_settings_window(app);
         }
         "quit" => {
@@ -196,6 +233,81 @@ fn generate_circle_rgba(r: u8, g: u8, b: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::ApiError;
+    use crate::config::schema::RecordingMode;
+    use crate::notifications::{delivery_issue, DeliveryOutcome};
+
+    #[test]
+    fn idle_issue_should_change_the_icon_without_blocking_the_next_recording() {
+        let issue = DictationIssue::transcription(ApiError::CreditBalanceExhausted.into());
+        for mode in [RecordingMode::Toggle, RecordingMode::PushToTalk] {
+            let shared = SharedAppState::new(mode);
+            shared.dispatch(&AppEvent::Failed(issue.message()));
+            shared.dispatch(&AppEvent::ErrorAcknowledged);
+            assert_eq!(
+                appearance(shared.current_state(), Some(&issue)),
+                (AppState::Error, issue.message())
+            );
+            assert_eq!(shared.current_state(), AppState::Idle);
+            assert_eq!(shared.ensure_hotkey_change_allowed(), Ok(()));
+            let event = shared.hotkey_event(true).unwrap();
+            assert_eq!(shared.dispatch(&event), AppState::Recording);
+        }
+    }
+
+    #[test]
+    fn previous_warning_should_not_mask_active_stages_or_survive_dismissal() {
+        let issue = delivery_issue(
+            DeliveryOutcome::PasteSent,
+            Some(ApiError::InsufficientQuota),
+        );
+        for state in [
+            AppState::Recording,
+            AppState::Transcribing,
+            AppState::Enhancing,
+            AppState::Pasting,
+            AppState::Error,
+        ] {
+            assert_eq!(
+                appearance(state, issue.as_ref()),
+                (state, tooltip_for_state(state).to_owned())
+            );
+        }
+        assert_eq!(
+            appearance(AppState::Idle, None),
+            (AppState::Idle, tooltip_for_state(AppState::Idle).to_owned())
+        );
+    }
+
+    #[test]
+    fn api_issue_tooltips_should_fit_the_windows_tray_buffer() {
+        for error in [
+            ApiError::CreditBalanceExhausted,
+            ApiError::InsufficientQuota,
+            ApiError::Http { status: 429 },
+            ApiError::RateLimited {
+                retry_after_sec: 60,
+            },
+            ApiError::OrganizationSpendLimit,
+            ApiError::OrganizationUsageLimit,
+            ApiError::BillingHardLimit,
+            ApiError::ProjectSpendLimit,
+            ApiError::ApiKeySpendLimit,
+            ApiError::AuthFailed,
+            ApiError::ModelUnavailable,
+            ApiError::UnsupportedParameter,
+        ] {
+            let transcription = DictationIssue::transcription(error.into());
+            let enhancement = delivery_issue(DeliveryOutcome::PasteSent, Some(error)).unwrap();
+            for issue in [transcription, enhancement] {
+                let (icon, tooltip) = appearance(AppState::Idle, Some(&issue));
+                assert_eq!(icon, AppState::Error);
+                assert_eq!(tooltip, issue.message());
+                // NOTIFYICONDATAW::szTip содержит 128 UTF-16 единиц вместе с NUL.
+                assert!(tooltip.encode_utf16().count() < 128, "{tooltip}");
+            }
+        }
+    }
 
     #[test]
     fn tooltip_should_include_app_name_and_state() {

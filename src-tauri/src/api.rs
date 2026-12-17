@@ -5,10 +5,11 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub(crate) const BASE_URL: &str = "https://api.openai.com";
 const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ERROR_BYTES: usize = 16 * 1024;
 
 /// Совместимость с записью корня со слешем и явным стандартным портом.
 /// В запросы уходит только константа. Даже нормализуемые пути, userinfo,
@@ -62,6 +63,24 @@ pub(crate) enum ApiError {
     AuthFailed,
     #[error("rate limited (HTTP 429), retry after {retry_after_sec}s")]
     RateLimited { retry_after_sec: u64 },
+    #[error("OpenAI API credits exhausted (HTTP 429). Add credits in API billing.")]
+    CreditBalanceExhausted,
+    #[error("Organization spending limit reached (HTTP 429). Check organization limits.")]
+    OrganizationSpendLimit,
+    #[error("Project spending limit reached (HTTP 429). Check project limits.")]
+    ProjectSpendLimit,
+    #[error("API key spending limit reached (HTTP 429). Check key limits.")]
+    ApiKeySpendLimit,
+    #[error("Organization usage limit reached (HTTP 429). Check organization limits.")]
+    OrganizationUsageLimit,
+    #[error("OpenAI API spending limit reached (HTTP 429). Check billing limits.")]
+    BillingHardLimit,
+    #[error("OpenAI API quota exceeded (HTTP 429). Check credits and limits.")]
+    InsufficientQuota,
+    #[error("Model unavailable (HTTP 404). Check model name and access.")]
+    ModelUnavailable,
+    #[error("Unsupported model settings (HTTP 400). Check model compatibility.")]
+    UnsupportedParameter,
     #[error("{reason} (HTTP {status})", reason = http_reason(*.status))]
     Http { status: u16 },
     #[error("timeout while reading API response (HTTP {status})")]
@@ -75,14 +94,84 @@ pub(crate) enum ApiError {
 fn http_reason(status: u16) -> &'static str {
     match status {
         300..=399 => "API redirect blocked",
-        403 => "API access denied",
-        400..=499 => "API rejected the request",
+        400 => "API rejected the request. Check model settings",
+        403 => "API access denied. Check project and key permissions",
+        429 => "OpenAI API limit reached. Check credits and limits",
+        401..=499 => "API rejected the request",
         500..=599 => "API server error",
         _ => "unexpected API response",
     }
 }
 
+// Не десериализуем message, param и другие поля, которые могут содержать ввод.
+#[derive(Deserialize, Default)]
+struct ErrorCodes {
+    code: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+async fn error_codes(mut response: Response) -> Option<ErrorCodes> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        error: ErrorCodes,
+    }
+
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_ERROR_BYTES as u64)
+    {
+        return None;
+    }
+    // Проверяем реальный объём и для ответов без Content-Length.
+    // Усечённый или оборванный ответ не используем даже при валидном начале.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_ERROR_BYTES - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(serde_json::from_slice::<Envelope>(&body).ok()?.error)
+}
+
 impl ApiError {
+    async fn rejection(response: Response) -> Self {
+        let status = response.status().as_u16();
+        let delay = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|seconds| seconds.clamp(1, 60));
+        let codes = error_codes(response).await.unwrap_or_default();
+
+        // Конкретный code важнее общего type и заголовка Retry-After.
+        for code in [codes.code, codes.kind].into_iter().flatten() {
+            return match (status, code.as_str()) {
+                (429, "credit_balance_exhausted") => Self::CreditBalanceExhausted,
+                (429, "organization_spend_limit_exceeded") => Self::OrganizationSpendLimit,
+                (429, "project_spend_limit_exceeded") => Self::ProjectSpendLimit,
+                (429, "api_key_spend_limit_exceeded") => Self::ApiKeySpendLimit,
+                (429, "organization_usage_limit_exceeded") => Self::OrganizationUsageLimit,
+                (429, "billing_hard_limit_reached") => Self::BillingHardLimit,
+                (429, "insufficient_quota") => Self::InsufficientQuota,
+                (429, "rate_limit_exceeded" | "slow_down" | "rate_limit_error") => {
+                    Self::RateLimited {
+                        retry_after_sec: delay.unwrap_or(5),
+                    }
+                }
+                (404, "model_not_found") => Self::ModelUnavailable,
+                (400, "unsupported_parameter" | "unsupported_value") => Self::UnsupportedParameter,
+                _ => continue,
+            };
+        }
+        match (status, delay) {
+            (429, Some(retry_after_sec)) => Self::RateLimited { retry_after_sec },
+            _ => Self::Http { status },
+        }
+    }
+
     fn transport(error: reqwest::Error) -> Self {
         if error.is_timeout() {
             Self::Timeout
@@ -175,18 +264,11 @@ impl ApiClient {
         let status = response.status();
         match status {
             StatusCode::UNAUTHORIZED => Err(ApiError::AuthFailed),
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after_sec = response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(5)
-                    .clamp(1, 60);
-                Err(ApiError::RateLimited { retry_after_sec })
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS => {
+                Err(ApiError::rejection(response).await)
             }
             status if status.is_success() => Ok(response),
-            // Включая 3xx. Не читаем ни тело ошибки, ни адрес перенаправления.
+            // Включая 3xx. Адрес перенаправления не читаем.
             _ => Err(ApiError::Http {
                 status: status.as_u16(),
             }),

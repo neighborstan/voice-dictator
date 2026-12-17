@@ -11,14 +11,6 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 5;
 /// Верхняя граница задержки backoff (секунды).
 const MAX_BACKOFF_SEC: u64 = 16;
 
-/// Нагрузка reasoning-процессора модели при enhance-запросе.
-/// "minimal" - минимальный reasoning, достаточный для нормализации текста.
-const REASONING_EFFORT: &str = "minimal";
-
-/// Многословность ответа модели.
-/// "low" - сжатый ответ без пояснений.
-const TEXT_VERBOSITY: &str = "low";
-
 const SYSTEM_PROMPT: &str = "\
 You are a text post-processor. Fix punctuation, grammar, and normalize \
 spacing/capitalization in the following dictated text. Do NOT change meaning, \
@@ -47,8 +39,10 @@ struct ResponsesRequest<'a> {
     model: &'a str,
     instructions: &'a str,
     input: &'a str,
-    reasoning: ReasoningParam,
-    text: TextParam,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ReasoningParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<TextParam>,
 }
 
 #[derive(Serialize)]
@@ -125,7 +119,7 @@ impl OpenAiEnhancer {
     ) -> Result<Self> {
         Ok(Self {
             client: ApiClient::new(base_url, api_key, connect_timeout)?,
-            model: model.to_string(),
+            model: model.trim().to_owned(),
             retry_count,
             read_timeout,
         })
@@ -143,7 +137,8 @@ impl OpenAiEnhancer {
         )
     }
 
-    /// Улучшение текста с retry и rate limiting.
+    /// После отказа API передаём причину вызывающему коду для доставки
+    /// исходной расшифровки с предупреждением.
     async fn do_enhance(&self, raw_text: &str, language: Option<&str>) -> Result<String> {
         let instructions = build_instructions(language);
         let mut retries_left = self.retry_count;
@@ -156,14 +151,10 @@ impl OpenAiEnhancer {
                         ValidationResult::Ok(text) | ValidationResult::Fallback(text) => Ok(text),
                     };
                 }
-                Err(EnhanceError::RateLimited { retry_after_sec }) => {
+                Err(e @ EnhanceError::RateLimited { retry_after_sec }) => {
                     rate_limit_retries += 1;
                     if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
-                        tracing::warn!(
-                            status = 429,
-                            "Enhance rate limit retries exhausted, returning raw text"
-                        );
-                        return Ok(raw_text.to_string());
+                        return Err(e);
                     }
                     tracing::warn!(
                         status = 429,
@@ -171,24 +162,9 @@ impl OpenAiEnhancer {
                          (attempt {rate_limit_retries}/{MAX_RATE_LIMIT_RETRIES})"
                     );
                     tokio::time::sleep(Duration::from_secs(retry_after_sec)).await;
-                    continue;
                 }
-                Err(e) if !Self::is_retryable(&e) => {
-                    if matches!(e, EnhanceError::Timeout) {
-                        tracing::warn!(
-                            timeout_sec = self.read_timeout.as_secs(),
-                            "Enhance timed out, returning raw text"
-                        );
-                    } else {
-                        tracing::warn!(error = %e, "Enhance failed, returning raw text");
-                    }
-                    return Ok(raw_text.to_string());
-                }
+                Err(e) if retries_left == 0 || !Self::is_retryable(&e) => return Err(e),
                 Err(e) => {
-                    if retries_left == 0 {
-                        tracing::warn!(error = %e, "Enhance retries exhausted, returning raw text");
-                        return Ok(raw_text.to_string());
-                    }
                     let attempt = self.retry_count - retries_left;
                     let backoff_sec = 1u64
                         .checked_shl(attempt)
@@ -222,16 +198,19 @@ impl OpenAiEnhancer {
 
     /// Одиночный HTTP-запрос к Responses API.
     async fn send_request(&self, instructions: &str, input: &str) -> Result<String> {
+        // Для произвольной модели оставляем настройки API по умолчанию.
+        // Даже наличие полей reasoning и text зависит от модели.
+        let effort = match self.model.as_str() {
+            "gpt-6-luna" | "gpt-6.1-terra" => Some("low"),
+            "gpt-5-mini" | "gpt-5-mini-2025-08-07" => Some("minimal"),
+            _ => None,
+        };
         let body = ResponsesRequest {
             model: &self.model,
             instructions,
             input,
-            reasoning: ReasoningParam {
-                effort: REASONING_EFFORT,
-            },
-            text: TextParam {
-                verbosity: TEXT_VERBOSITY,
-            },
+            reasoning: effort.map(|effort| ReasoningParam { effort }),
+            text: effort.map(|_| TextParam { verbosity: "low" }),
         };
 
         let (resp, status) = self
@@ -720,27 +699,31 @@ mod integration_tests {
                 .await;
 
             let client = create_test_client(&server.uri()).await;
-            assert_eq!(client.do_enhance(raw, None).await.unwrap(), raw);
+            assert_eq!(
+                client.do_enhance(raw, None).await,
+                Err(EnhanceError::InvalidResponse { status: 200 })
+            );
         }
     }
 
     #[tokio::test]
-    async fn enhance_should_fallback_on_empty_response() {
+    async fn enhance_should_report_empty_response_without_retrying() {
         // Given
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/responses"))
             .respond_with(ResponseTemplate::new(200).set_body_json(make_responses_json("")))
+            .expect(1)
             .mount(&server)
             .await;
 
         let client = create_test_client(&server.uri()).await;
 
-        // When: пустой output → InvalidResponse (non-retryable) → fallback
+        // When
         let result = client.do_enhance("hello world", None).await;
 
-        // Then: возвращается исходный текст
-        assert_eq!(result.unwrap(), "hello world");
+        // Then
+        assert_eq!(result, Err(EnhanceError::InvalidResponse { status: 200 }));
     }
 
     #[tokio::test]
@@ -826,7 +809,10 @@ mod integration_tests {
                 .await;
 
             let client = create_test_client(&server.uri()).await;
-            assert_eq!(client.enhance(raw, None).await.unwrap(), raw);
+            assert_eq!(
+                client.enhance(raw, None).await,
+                Err(EnhanceError::Http { status })
+            );
             let attempts = server.received_requests().await.unwrap();
             assert_eq!(attempts.len(), if after_error { 2 } else { 1 });
             assert!(recipient.received_requests().await.unwrap().is_empty());
@@ -834,12 +820,13 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn enhance_should_return_raw_on_api_failure() {
+    async fn enhance_should_report_auth_failure_without_retrying() {
         // Given: always 401
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/responses"))
             .respond_with(ResponseTemplate::new(401))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -848,12 +835,12 @@ mod integration_tests {
         // When
         let result = client.do_enhance("my original text", None).await;
 
-        // Then: non-retryable ошибка → fallback к исходному тексту
-        assert_eq!(result.unwrap(), "my original text");
+        // Then
+        assert_eq!(result, Err(EnhanceError::AuthFailed));
     }
 
     #[tokio::test]
-    async fn enhance_should_return_raw_after_exhausting_retries() {
+    async fn enhance_should_report_server_error_after_exhausting_retries() {
         // Given: always 500
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -868,8 +855,42 @@ mod integration_tests {
         // When
         let result = client.do_enhance("my text here", None).await;
 
-        // Then: retry исчерпаны → fallback к исходному тексту
-        assert_eq!(result.unwrap(), "my text here");
+        // Then
+        assert_eq!(result, Err(EnhanceError::Http { status: 500 }));
+    }
+
+    #[tokio::test]
+    async fn enhance_should_report_exhausted_credits_without_retrying() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .append_header("Retry-After", "1")
+                    .set_body_json(serde_json::json!({
+                        "error": {
+                            "type": "insufficient_quota",
+                            "code": "credit_balance_exhausted",
+                            "message": "TEST-PRIVATE-INPUT test-api-key"
+                        }
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = create_test_client(&server.uri()).await;
+        let error = client
+            .enhance("TEST-PRIVATE-INPUT", None)
+            .await
+            .unwrap_err();
+
+        assert!(!matches!(error, EnhanceError::RateLimited { .. }));
+        assert!(error.to_string().contains("HTTP 429"));
+        for message in [error.to_string(), format!("{error:?}")] {
+            assert!(!message.contains("TEST-PRIVATE-INPUT"));
+            assert!(!message.contains("test-api-key"));
+        }
     }
 
     #[tokio::test]
@@ -916,40 +937,52 @@ mod integration_tests {
         // When
         let result = client.do_enhance("some text", None).await;
 
-        // Then: non-retryable, возвращается исходный текст
-        assert_eq!(result.unwrap(), "some text");
+        // Then
+        assert_eq!(result, Err(EnhanceError::Http { status: 400 }));
     }
 
     #[tokio::test]
-    async fn enhance_should_send_correct_request_body() {
-        // Given
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/responses"))
-            .and(header("authorization", "Bearer test-api-key"))
-            .and(header("content-type", "application/json"))
-            .and(body_json(serde_json::json!({
-                "model": "gpt-5-mini",
+    async fn enhance_should_send_only_supported_model_parameters() {
+        for (model, effort) in [
+            ("gpt-6-luna", Some("low")),
+            ("gpt-6.1-terra", Some("low")),
+            ("gpt-5-mini", Some("minimal")),
+            ("custom-model", None),
+        ] {
+            let server = MockServer::start().await;
+            let mut expected = serde_json::json!({
+                "model": model,
                 "instructions": SYSTEM_PROMPT,
-                "input": "test text",
-                "reasoning": { "effort": REASONING_EFFORT },
-                "text": { "verbosity": TEXT_VERBOSITY }
-            })))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(make_responses_json("Test text.")),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
+                "input": "test text"
+            });
+            if let Some(effort) = effort {
+                expected["reasoning"] = serde_json::json!({ "effort": effort });
+                expected["text"] = serde_json::json!({ "verbosity": "low" });
+            }
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .and(header("authorization", "Bearer test-api-key"))
+                .and(header("content-type", "application/json"))
+                .and(body_json(expected))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(make_responses_json("Test text.")),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        // Слеш в настройках не должен создавать двойной слеш в пути запроса.
-        let client = create_test_client(&format!("{}/", server.uri())).await;
+            let config = crate::config::schema::AppConfig {
+                api_base_url: format!("{}/", server.uri()),
+                enhance_model: format!(" {model} "),
+                ..Default::default()
+            };
+            let client = OpenAiEnhancer::from_config(&config, "test-api-key").unwrap();
 
-        // When
-        let result = client.do_enhance("test text", None).await;
-
-        // Then
-        assert_eq!(result.unwrap(), "Test text.");
+            assert_eq!(
+                client.enhance("test text", None).await.unwrap(),
+                "Test text."
+            );
+        }
     }
 
     #[tokio::test]
@@ -959,6 +992,7 @@ mod integration_tests {
         Mock::given(method("POST"))
             .and(path("/v1/responses"))
             .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -967,8 +1001,8 @@ mod integration_tests {
         // When
         let result = client.do_enhance("original text here", None).await;
 
-        // Then: InvalidResponse is non-retryable -> fallback
-        assert_eq!(result.unwrap(), "original text here");
+        // Then
+        assert_eq!(result, Err(EnhanceError::InvalidResponse { status: 200 }));
     }
 
     #[tokio::test]
@@ -982,6 +1016,7 @@ mod integration_tests {
                     .set_body_json(make_responses_json("too late"))
                     .set_delay(Duration::from_secs(10)),
             )
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -991,15 +1026,15 @@ mod integration_tests {
             "gpt-5-mini",
             Duration::from_secs(5),
             Duration::from_millis(200),
-            0, // без retry
+            2,
         )
         .unwrap();
 
         // When
         let result = client.do_enhance("my text", None).await;
 
-        // Then: timeout → fallback к исходному тексту
-        assert_eq!(result.unwrap(), "my text");
+        // Then
+        assert_eq!(result, Err(EnhanceError::Timeout));
     }
 
     #[tokio::test]

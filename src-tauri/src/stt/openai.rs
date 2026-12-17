@@ -36,7 +36,7 @@ impl OpenAiSttClient {
     /// - `model` - модель STT из конфига
     /// - `connect_timeout` - таймаут установки соединения
     /// - `read_timeout` - таймаут ожидания ответа
-    /// - `retry_count` - повторы при сбоях сети и ответах 5xx, для 429 действует отдельный лимит
+    /// - `retry_count` - повторы при сбоях сети и ответах 5xx, для временных 429 действует отдельный лимит
     pub fn new(
         base_url: &str,
         api_key: &str,
@@ -47,7 +47,7 @@ impl OpenAiSttClient {
     ) -> Result<Self> {
         Ok(Self {
             client: ApiClient::new(base_url, api_key, connect_timeout)?,
-            model: model.to_string(),
+            model: model.trim().to_string(),
             retry_count,
             read_timeout,
         })
@@ -128,10 +128,12 @@ impl OpenAiSttClient {
             .text("response_format", "json")
             .part("file", file_part);
 
-        if let Some(lang) = language {
-            if lang != "auto" {
-                form = form.text("language", lang.to_string());
-            }
+        if let Some(lang) = language.filter(|lang| *lang != "auto") {
+            let field = match self.model.as_str() {
+                "gpt-transcribe" => "languages[]",
+                _ => "language",
+            };
+            form = form.text(field, lang.to_string());
         }
 
         let (body, _) = self
@@ -414,6 +416,37 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn transcribe_should_not_retry_when_credits_are_exhausted_even_with_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .append_header("Retry-After", "1")
+                    .set_body_json(serde_json::json!({
+                        "error": {
+                            "code": "credit_balance_exhausted",
+                            "type": "insufficient_quota",
+                            "message": "TEST-ECHO-429"
+                        }
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = create_test_client(&server.uri()).await;
+
+        let error = client.transcribe(b"TEST-AUDIO", None).await.unwrap_err();
+
+        assert!(!matches!(
+            error,
+            SttError::Api(ApiError::RateLimited { .. })
+        ));
+        assert!(error.to_string().contains("HTTP 429"));
+        assert!(!error.to_string().contains("TEST-ECHO-429"));
+    }
+
+    #[tokio::test]
     async fn transcribe_should_retry_on_5xx() {
         // Given: first request -> 500, second -> 200
         let server = MockServer::start().await;
@@ -537,27 +570,45 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn transcribe_should_pass_language_param() {
-        // Given: mock expects "language" field with value "ru" in multipart body
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/audio/transcriptions"))
-            .and(BodyContains("name=\"language\"".to_string()))
-            .and(BodyContains("\r\n\r\nru\r\n".to_string()))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": "test" })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
+    async fn transcribe_should_send_only_the_language_field_supported_by_the_model() {
+        for (model, language, expected_field) in [
+            (" gpt-transcribe ", Some("ru"), Some("languages[]")),
+            ("gpt-4o-mini-transcribe", Some("ru"), Some("language")),
+            ("gpt-transcribe", Some("auto"), None),
+            ("gpt-transcribe", None, None),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": "test" })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let config = crate::config::schema::AppConfig {
+                api_base_url: server.uri(),
+                stt_model: model.into(),
+                ..Default::default()
+            };
+            let client = OpenAiSttClient::from_config(&config, "test-api-key").unwrap();
 
-        let client = create_test_client(&server.uri()).await;
+            client
+                .transcribe(&make_test_audio(), language)
+                .await
+                .unwrap();
 
-        // When
-        let result = client.do_transcribe(&make_test_audio(), Some("ru")).await;
-
-        // Then
-        assert_eq!(result.unwrap(), "test");
+            let requests = server.received_requests().await.unwrap();
+            let body = String::from_utf8_lossy(&requests[0].body);
+            assert!(body.contains(&format!("name=\"model\"\r\n\r\n{}\r\n", model.trim())));
+            assert_eq!(
+                body.matches("name=\"language").count(),
+                usize::from(expected_field.is_some())
+            );
+            if let Some(field) = expected_field {
+                assert!(body.contains(&format!("name=\"{field}\"\r\n\r\nru\r\n")));
+            }
+        }
     }
 
     #[tokio::test]

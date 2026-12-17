@@ -100,7 +100,8 @@ async fn trace_should_keep_status_and_metrics_but_exclude_secrets_from_both_outp
         .expect(2)
         .mount(&server)
         .await;
-    assert!(matches!(process(&server).await, ProcessingOutcome::Text(text) if text == RAW));
+    assert!(matches!(process(&server).await,
+        ProcessingOutcome::Text { text, warning: Some(crate::api::ApiError::Http { status: 500 }) } if text == RAW));
     server.verify().await;
     server.reset().await;
 
@@ -117,7 +118,9 @@ async fn trace_should_keep_status_and_metrics_but_exclude_secrets_from_both_outp
         })))
         .mount(&server)
         .await;
-    assert!(matches!(process(&server).await, ProcessingOutcome::Text(text) if text == EDIT));
+    assert!(
+        matches!(process(&server).await, ProcessingOutcome::Text { text, warning: None } if text == EDIT)
+    );
 
     for output in [file.contents(), console.contents()] {
         for expected in [
@@ -149,9 +152,10 @@ async fn transcription_error_for_notifications_should_include_stage_and_observed
             .expect(1)
             .mount(&server)
             .await;
-        let ProcessingOutcome::Error(message) = process(&server).await else {
+        let ProcessingOutcome::Error(issue) = process(&server).await else {
             panic!("expected failed transcription")
         };
+        let message = issue.message();
         assert!(message.contains("Transcription failed"));
         assert!(message.contains(&format!("HTTP {status}")));
         assert!(!message.contains("PRIVATE-MARKER"));

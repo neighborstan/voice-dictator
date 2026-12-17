@@ -14,8 +14,9 @@ mod tray;
 #[allow(dead_code, unused_imports)]
 mod vad;
 
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
+use crate::config::key_check::{self, KeyCheck, KeyStatus};
 use crate::config::schema::AppConfig;
 use crate::config::settings::Settings;
 use crate::pipeline::{PipelineState, ResultText};
@@ -26,6 +27,31 @@ use crate::state::{AppEvent, AppState, SharedAppState};
 #[tauri::command]
 fn get_config(settings: tauri::State<'_, Settings>) -> AppConfig {
     settings.current()
+}
+
+#[derive(serde::Serialize)]
+struct Feedback {
+    key: KeyStatus,
+    issue: Option<notifications::DictationIssue>,
+}
+
+#[tauri::command]
+fn get_feedback(
+    state: tauri::State<'_, PipelineState>,
+    check: tauri::State<'_, KeyCheck>,
+) -> Feedback {
+    // В Settings для отказа ключа есть отдельная строка с действием.
+    let issue = state.last_issue().filter(|issue| !issue.rejected_key);
+    Feedback {
+        key: check.status(),
+        issue,
+    }
+}
+
+fn feedback_changed<R: Runtime>(app: &AppHandle<R>) {
+    if app.emit_to("settings", "feedback-changed", ()).is_err() {
+        tracing::warn!("could not refresh the status in Settings");
+    }
 }
 
 #[tauri::command]
@@ -65,16 +91,78 @@ async fn apply_settings(app: AppHandle, desired: AppConfig) -> Result<AppConfig,
         .map_err(|_| "Could not confirm settings were saved.")?
 }
 
-/// Проверяет наличие API-ключа в OS keychain.
+/// Обновления хранилища и статуса проходят в той же очереди, что и хоткей.
+/// Сеть не блокирует эту очередь. Устаревший ответ не меняет ни окно, ни трей.
+fn start_key_check<R: Runtime>(app: &AppHandle<R>, key: String) {
+    let revision = app.state::<KeyCheck>().begin();
+    feedback_changed(app);
+    let base_url = app.state::<Settings>().current().api_base_url;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let status = key_check::verify(&base_url, &key).await;
+        drop(key);
+        let app = handle.clone();
+        if handle
+            .run_on_main_thread(move || {
+                if !app.state::<KeyCheck>().finish(revision, status.clone()) {
+                    return;
+                }
+                if status == KeyStatus::Rejected {
+                    let issue = notifications::DictationIssue::rejected_key();
+                    notifications::notify_error(&app, &issue.message());
+                    if app.state::<PipelineState>().last_issue().is_none() {
+                        pipeline::publish_issue(&app, Some(issue));
+                    }
+                } else if app
+                    .state::<PipelineState>()
+                    .last_issue()
+                    .is_some_and(|issue| issue.rejected_key)
+                {
+                    pipeline::publish_issue(&app, None);
+                }
+                feedback_changed(&app);
+                if app.state::<SharedAppState>().current_state() == AppState::Idle {
+                    tray::update_tray(&app, AppState::Idle);
+                }
+            })
+            .is_err()
+        {
+            tracing::warn!("could not apply the API key check result");
+        }
+    });
+}
+
+fn check_saved_key<R: Runtime>(app: &AppHandle<R>) {
+    let check = app.state::<KeyCheck>();
+    if check.status() == KeyStatus::Checking {
+        return;
+    }
+    let status = match config::secrets::load_api_key() {
+        Ok(Some(key)) => return start_key_check(app, key),
+        Ok(None) => KeyStatus::Missing,
+        Err(_) => KeyStatus::Unverified {
+            message: "Could not read the system key store. Check access and try again.".into(),
+        },
+    };
+    check.finish(check.begin(), status);
+    feedback_changed(app);
+}
+
 #[tauri::command]
-fn get_has_api_key() -> bool {
-    config::secrets::has_api_key()
+fn recheck_api_key(app: AppHandle) {
+    check_saved_key(&app);
 }
 
 /// Сохраняет API-ключ в OS keychain.
 #[tauri::command]
-fn save_api_key(key: String) -> Result<(), String> {
-    config::secrets::store_api_key(&key).map_err(|e| e.to_string())
+fn save_api_key(app: AppHandle, key: String) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Enter an API key.".into());
+    }
+    config::secrets::store_api_key(key).map_err(|e| e.to_string())?;
+    start_key_check(&app, key.to_owned());
+    Ok(())
 }
 
 /// Проверяет валидность API-ключа запросом к OpenAI API.
@@ -162,10 +250,18 @@ pub(crate) fn dispatch_and_update<R: Runtime>(app: &AppHandle<R>, event: AppEven
         AppEvent::HotkeyPressed | AppEvent::HotkeyDown | AppEvent::StartRecording
     ) {
         let shared = app.state::<SharedAppState>();
-        if shared.current_state() == AppState::Idle && !config::secrets::has_api_key() {
-            notifications::notify_error(app, "Set API key in Settings first");
-            open_settings_window(app);
-            return;
+        if shared.current_state() == AppState::Idle {
+            let status = app.state::<KeyCheck>().status();
+            if status == KeyStatus::Rejected {
+                notifications::notify_error(app, "API key rejected. Replace it in Settings.");
+                open_settings_window(app);
+                return;
+            }
+            if status == KeyStatus::Missing || !config::secrets::has_api_key() {
+                notifications::notify_error(app, "Set API key in Settings first");
+                open_settings_window(app);
+                return;
+            }
         }
     }
 
@@ -202,7 +298,7 @@ fn handle_transition_side_effects<R: Runtime>(app: &AppHandle<R>, old: AppState,
         }
         (AppState::Transcribing | AppState::Enhancing, AppState::Idle) => {
             pipeline::cancel_pipeline(app);
-            notifications::notify_delivery(app, notifications::DeliveryOutcome::Cancelled);
+            notifications::notify_delivery(app, notifications::DeliveryOutcome::Cancelled, None);
         }
         _ => {}
     }
@@ -235,13 +331,15 @@ pub fn run() {
         )
         .manage(SharedAppState::new(recording_mode))
         .manage(Settings::new(app_config))
+        .manage(KeyCheck::default())
         .manage(PipelineState::new())
         .manage(ResultText::default())
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_feedback,
             save_config,
             reset_config,
-            get_has_api_key,
+            recheck_api_key,
             save_api_key,
             validate_api_key,
             get_result_text,
@@ -265,8 +363,8 @@ pub fn run() {
                 );
             }
 
-            // Onboarding: открыть настройки при первом запуске (нет API-ключа)
-            if !config::secrets::has_api_key() {
+            check_saved_key(app.handle());
+            if app.state::<KeyCheck>().status() == KeyStatus::Missing {
                 open_settings_onboarding(app.handle());
             }
 

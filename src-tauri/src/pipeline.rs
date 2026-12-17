@@ -6,13 +6,15 @@ use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
+use crate::api::ApiError;
 use crate::audio::capture_cpal::{AudioCapture, CaptureControl};
 use crate::audio::monitor::{Captured, StopReason};
 use crate::audio::preprocess::{self, TARGET_SAMPLE_RATE};
 use crate::audio::CaptureFormat;
+use crate::config::key_check::{KeyCheck, KeyStatus};
 use crate::config::schema::AppConfig;
 use crate::enhance::{EnhanceProvider, OpenAiEnhancer};
-use crate::notifications::{self, DeliveryOutcome};
+use crate::notifications::{self, DeliveryOutcome, DictationIssue};
 use crate::paste::{self, PasteStatus};
 use crate::state::{AppEvent, AppState, SharedAppState};
 use crate::stt::{self, OpenAiSttClient};
@@ -23,6 +25,8 @@ use crate::tray;
 pub struct PipelineState {
     capture: Mutex<Option<Arc<CaptureControl>>>,
     processing: Mutex<Option<Processing>>,
+    // Предупреждение не удерживает автомат в Error и не блокирует хоткей.
+    last_issue: Mutex<Option<DictationIssue>>,
     pub(crate) show_notifications: AtomicBool,
 }
 
@@ -30,6 +34,7 @@ pub struct PipelineState {
 struct Session {
     cancel: AtomicBool,
     delivery: paste::DeliveryGate,
+    key_revision: u64,
 }
 
 struct Processing {
@@ -41,6 +46,22 @@ struct Processing {
 impl PipelineState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn last_issue(&self) -> Option<DictationIssue> {
+        self.last_issue
+            .lock()
+            .expect("issue mutex poisoned")
+            .clone()
+    }
+
+    fn replace_issue(&self, issue: Option<DictationIssue>) -> bool {
+        let mut current = self.last_issue.lock().expect("issue mutex poisoned");
+        if *current == issue {
+            return false;
+        }
+        *current = issue;
+        true
     }
 
     fn begin_capture(&self, control: CaptureControl, config: &AppConfig) -> Arc<CaptureControl> {
@@ -125,6 +146,13 @@ impl PipelineState {
     }
 }
 
+/// Обновляем открытые настройки без смены фокуса и перезагрузки формы.
+pub(crate) fn publish_issue<R: Runtime>(app: &AppHandle<R>, issue: Option<DictationIssue>) {
+    if app.state::<PipelineState>().replace_issue(issue) {
+        crate::feedback_changed(app);
+    }
+}
+
 /// Текст для ручного копирования при недоступной или небезопасной вставке.
 #[derive(Default)]
 pub struct ResultText {
@@ -155,7 +183,14 @@ pub fn start_recording<R: Runtime>(app: &AppHandle<R>, config: AppConfig) {
     let (capture, control) = match AudioCapture::start() {
         Ok(pair) => pair,
         Err(e) => {
-            handle_pipeline_error(app, &format!("Failed to start recording: {e}"));
+            tracing::warn!(error = %e, "could not start recording");
+            handle_pipeline_error(
+                app,
+                DictationIssue::local(
+                    "Recording failed",
+                    "Check the microphone and microphone permissions.",
+                ),
+            );
             return;
         }
     };
@@ -174,8 +209,35 @@ pub fn start_recording<R: Runtime>(app: &AppHandle<R>, config: AppConfig) {
             }
             match captured {
                 Ok((Ok(data), config)) => finish_recording(&app, data, config, target),
-                Ok((Err(e), _)) => handle_pipeline_error(&app, &e.to_string()),
-                Err(_) => handle_pipeline_error(&app, "Audio capture failed. Recording discarded."),
+                Ok((Err(crate::audio::AudioError::NoSpeech), _)) => {
+                    handle_pipeline_error(&app, DictationIssue::no_speech());
+                }
+                Ok((Err(crate::audio::AudioError::Detector(_)), _)) => {
+                    handle_pipeline_error(
+                        &app,
+                        DictationIssue::local(
+                            "Silence detection failed",
+                            "Recording discarded. Check auto-stop in Settings.",
+                        ),
+                    );
+                }
+                Ok((Err(e), _)) => {
+                    tracing::warn!(error = %e, "recording discarded");
+                    handle_pipeline_error(
+                        &app,
+                        DictationIssue::local(
+                            "Recording failed",
+                            "Audio capture stopped. Recording discarded. Check the microphone.",
+                        ),
+                    );
+                }
+                Err(_) => handle_pipeline_error(
+                    &app,
+                    DictationIssue::local(
+                        "Recording failed",
+                        "Audio capture failed. Recording discarded.",
+                    ),
+                ),
             }
         }) {
             tracing::error!(error = %e, "failed to dispatch recording result");
@@ -212,19 +274,36 @@ fn finish_recording<R: Runtime>(
         return;
     }
 
+    let check = app.state::<KeyCheck>();
+    if check.status() == KeyStatus::Rejected {
+        handle_pipeline_error(app, DictationIssue::rejected_key());
+        return;
+    }
     let api_key = match crate::config::secrets::load_api_key() {
         Ok(Some(key)) => key,
         Ok(None) => {
-            handle_pipeline_error(app, "API key not configured");
+            handle_pipeline_error(
+                app,
+                DictationIssue::local("API key not configured", "Set an API key in Settings."),
+            );
             return;
         }
-        Err(e) => {
-            handle_pipeline_error(app, &format!("Failed to load API key: {e}"));
+        Err(_) => {
+            handle_pipeline_error(
+                app,
+                DictationIssue::local(
+                    "Could not load API key",
+                    "Check access to the system key store.",
+                ),
+            );
             return;
         }
     };
 
-    let session = Arc::new(Session::default());
+    let session = Arc::new(Session {
+        key_revision: check.revision(),
+        ..Session::default()
+    });
     let task = tauri::async_runtime::spawn(run_pipeline(
         app.clone(),
         data,
@@ -254,7 +333,10 @@ pub fn cancel_pipeline<R: Runtime>(app: &AppHandle<R>) {
 #[cfg_attr(test, derive(Debug))]
 pub(crate) enum ProcessingOutcome {
     /// Текст готов к вставке или показу в окне результата.
-    Text(String),
+    Text {
+        text: String,
+        warning: Option<ApiError>,
+    },
     /// Запись слишком короткая после обрезки тишины.
     TooShort { duration_ms: u32 },
     /// STT вернул пустой текст (речь не обнаружена).
@@ -262,7 +344,7 @@ pub(crate) enum ProcessingOutcome {
     /// Обработка отменена пользователем.
     Cancelled,
     /// Неустранимая ошибка в процессе обработки.
-    Error(String),
+    Error(DictationIssue),
 }
 
 /// Основная обработка аудио: препроцессинг -> обрезка -> STT -> enhance.
@@ -337,7 +419,7 @@ pub(crate) async fn process_audio(
     let stt_client = match OpenAiSttClient::from_config(config, api_key) {
         Ok(c) => c,
         Err(e) => {
-            return ProcessingOutcome::Error(format!("STT client error: {e}"));
+            return ProcessingOutcome::Error(DictationIssue::transcription(e));
         }
     };
 
@@ -353,7 +435,7 @@ pub(crate) async fn process_audio(
     {
         Ok(text) => text,
         Err(e) => {
-            return ProcessingOutcome::Error(format!("Transcription failed: {e}"));
+            return ProcessingOutcome::Error(DictationIssue::transcription(e));
         }
     };
 
@@ -380,7 +462,7 @@ pub(crate) async fn process_audio(
     }
 
     // Шаг 5: Enhance (если включено)
-    let text = if config.enhance_enabled {
+    let (text, warning) = if config.enhance_enabled {
         let step = Instant::now();
         match enhance_text(config, api_key, &raw_text, language).await {
             Ok(enhanced) => {
@@ -390,16 +472,16 @@ pub(crate) async fn process_audio(
                     enhanced_chars = enhanced.chars().count(),
                     "enhance complete"
                 );
-                enhanced
+                (enhanced, None)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "enhance failed, using raw text");
-                raw_text
+                tracing::warn!(error = %e, "Enhance request failed, returning raw text");
+                (raw_text, Some(e))
             }
         }
     } else {
         tracing::debug!("enhance disabled, using raw text");
-        raw_text
+        (raw_text, None)
     };
 
     if is_cancelled() {
@@ -413,7 +495,7 @@ pub(crate) async fn process_audio(
         "pipeline processing completed"
     );
 
-    ProcessingOutcome::Text(text)
+    ProcessingOutcome::Text { text, warning }
 }
 
 // Все изменения состояния и уведомления проходят через ту же очередь, что и
@@ -460,8 +542,10 @@ async fn run_pipeline<R: Runtime>(
     )
     .await;
     drop(data);
+    drop(api_key);
+    let key_revision = session.key_revision;
 
-    if let ProcessingOutcome::Text(text) = outcome {
+    if let ProcessingOutcome::Text { text, warning } = outcome {
         // До подтверждения перехода в Pasting задачу можно прервать целиком.
         // После него за отмену и очистку отвечает сам исполнитель вставки.
         if post_if_current(&app, &session, |app| {
@@ -497,8 +581,17 @@ async fn run_pipeline<R: Runtime>(
         .unwrap_or(DeliveryOutcome::ResultFailed);
         drop(post_if_current(&app, &session, move |app| {
             let quit = app.state::<PipelineState>().finish_processing();
+            let issue = notifications::delivery_issue(delivery, warning);
+            if delivery != DeliveryOutcome::Cancelled {
+                if matches!(warning, Some(ApiError::AuthFailed | ApiError::InvalidKey))
+                    && app.state::<KeyCheck>().reject(key_revision)
+                {
+                    crate::feedback_changed(app);
+                }
+                publish_issue(app, issue.clone());
+            }
             dispatch_pipeline_event(app, AppEvent::PasteDone);
-            notifications::notify_delivery(app, delivery);
+            notifications::notify_delivery(app, delivery, issue.as_ref());
             if quit {
                 app.exit(0);
             }
@@ -509,16 +602,27 @@ async fn run_pipeline<R: Runtime>(
             match outcome {
                 ProcessingOutcome::TooShort { duration_ms } => {
                     tracing::info!(duration_ms, "recording too short");
-                    notifications::notify_error(app, "Recording too short, try again");
+                    report_issue(
+                        app,
+                        DictationIssue::local(
+                            "Recording too short",
+                            "Try recording a longer phrase.",
+                        ),
+                    );
                     abort_pipeline(app);
                 }
                 ProcessingOutcome::NoSpeech => {
-                    notifications::notify_error(app, "No speech detected");
+                    report_issue(app, DictationIssue::no_speech());
                     abort_pipeline(app);
                 }
-                ProcessingOutcome::Error(msg) => handle_pipeline_error(app, &msg),
+                ProcessingOutcome::Error(issue) => {
+                    if issue.rejected_key && app.state::<KeyCheck>().reject(key_revision) {
+                        crate::feedback_changed(app);
+                    }
+                    handle_pipeline_error(app, issue)
+                }
                 ProcessingOutcome::Cancelled => abort_pipeline(app),
-                ProcessingOutcome::Text(_) => unreachable!(),
+                ProcessingOutcome::Text { .. } => unreachable!(),
             }
         }));
     }
@@ -558,13 +662,10 @@ async fn enhance_text(
     api_key: &str,
     raw_text: &str,
     language: Option<&str>,
-) -> std::result::Result<String, String> {
-    let enhancer =
-        OpenAiEnhancer::from_config(config, api_key).map_err(|e| format!("enhance init: {e}"))?;
-    enhancer
+) -> std::result::Result<String, ApiError> {
+    OpenAiEnhancer::from_config(config, api_key)?
         .enhance(raw_text, language)
         .await
-        .map_err(|e| e.to_string())
 }
 
 /// Отправляет событие pipeline: переход состояния + трей + уведомление.
@@ -577,17 +678,19 @@ fn dispatch_pipeline_event<R: Runtime>(app: &AppHandle<R>, event: AppEvent) {
     }
 }
 
-/// Обрабатывает ошибку pipeline: уведомление, переход в Error, авто-восстановление в Idle.
-fn handle_pipeline_error<R: Runtime>(app: &AppHandle<R>, message: &str) {
+fn report_issue<R: Runtime>(app: &AppHandle<R>, issue: DictationIssue) {
+    notifications::notify_error(app, &issue.message());
+    publish_issue(app, Some(issue));
+}
+
+/// Состояние возвращается в Idle, но пользователь по-прежнему видит причину.
+fn handle_pipeline_error<R: Runtime>(app: &AppHandle<R>, issue: DictationIssue) {
+    let message = issue.message();
     tracing::error!("pipeline error: {message}");
-    notifications::notify_error(app, message);
+    report_issue(app, issue);
 
     let shared = app.state::<SharedAppState>();
-
-    let (_, error_state) = shared.dispatch_with_old(&AppEvent::Failed(message.to_string()));
-    tray::update_tray(app, error_state);
-
-    // Авто-восстановление в Idle
+    shared.dispatch_with_old(&AppEvent::Failed(message));
     let (_, idle_state) = shared.dispatch_with_old(&AppEvent::ErrorAcknowledged);
     tray::update_tray(app, idle_state);
 }
@@ -635,6 +738,21 @@ fn show_result_window<R: Runtime>(app: &AppHandle<R>, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_issue_should_survive_cancellation_until_cleared_or_replaced() {
+        let state = PipelineState::new();
+        let issue = DictationIssue::transcription(ApiError::CreditBalanceExhausted.into());
+        assert_eq!(state.last_issue(), None);
+        assert!(state.replace_issue(Some(issue.clone())));
+        state.cancel();
+        assert_eq!(state.last_issue(), Some(issue.clone()));
+        assert!(!state.replace_issue(Some(issue)));
+        assert!(state.replace_issue(Some(DictationIssue::no_speech())));
+        assert_eq!(state.last_issue(), Some(DictationIssue::no_speech()));
+        assert!(state.replace_issue(None));
+        assert_eq!(state.last_issue(), None);
+    }
 
     #[test]
     fn cancelled_session_cannot_open_result_or_deliver_late_events() {
@@ -847,6 +965,65 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn exhausted_credits_should_stop_transcription_or_keep_original_on_enhancement_failure() {
+        let audio = generate_tone(16000, 1000, 0.3);
+        let raw = "TEST-PRIVATE original transcript";
+        for fail_stt in [true, false] {
+            let server = MockServer::start().await;
+            let mut config = make_test_config(&server.uri());
+            config.language = "ru".to_owned();
+            config.retry_count = 2;
+            let refused = || {
+                ResponseTemplate::new(429)
+                    .append_header("Retry-After", "1")
+                    .set_body_json(serde_json::json!({"error": {
+                        "type": "insufficient_quota", "code": "credit_balance_exhausted",
+                        "message": raw
+                    }}))
+            };
+            Mock::given(path("/v1/audio/transcriptions"))
+                .respond_with(if fail_stt {
+                    refused()
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"text":raw}))
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/v1/responses"))
+                .respond_with(refused())
+                .expect(if fail_stt { 0 } else { 1 })
+                .mount(&server)
+                .await;
+            let result = process_audio(
+                &audio,
+                &make_test_format(),
+                &config,
+                "TEST-PRIVATE-KEY",
+                &AtomicBool::new(false),
+                || assert!(!fail_stt),
+            )
+            .await;
+            let issue = match result {
+                ProcessingOutcome::Error(issue) if fail_stt => {
+                    assert_eq!(issue.title, "Transcription failed");
+                    issue
+                }
+                ProcessingOutcome::Text { text, warning } if !fail_stt => {
+                    assert_eq!(text, raw);
+                    assert_eq!(warning, Some(ApiError::CreditBalanceExhausted));
+                    notifications::delivery_issue(DeliveryOutcome::PasteSent, warning).unwrap()
+                }
+                _ => panic!("unexpected outcome for exhausted credits"),
+            };
+            assert!(issue.detail.contains("credits exhausted"));
+            assert!(!issue.rejected_key);
+            assert!(!issue.message().contains("TEST-PRIVATE"));
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
     async fn pipeline_should_complete_happy_path_with_mock_stt_and_enhance() {
         // Given: mock STT возвращает сырой текст, mock enhance - улучшенный.
         let server = MockServer::start().await;
@@ -884,7 +1061,10 @@ mod integration_tests {
 
         // Then
         match outcome {
-            ProcessingOutcome::Text(text) => {
+            ProcessingOutcome::Text {
+                text,
+                warning: None,
+            } => {
                 assert_eq!(text, "Hello, world!");
             }
             other => panic!("ожидался Text, получено: {other:?}"),
@@ -944,7 +1124,10 @@ mod integration_tests {
 
         // Then: текст извлечен из message-элемента, reasoning-элемент пропущен
         match outcome {
-            ProcessingOutcome::Text(text) => {
+            ProcessingOutcome::Text {
+                text,
+                warning: None,
+            } => {
                 assert_eq!(
                     text, "Test transcription result.",
                     "текст должен быть извлечен из message-элемента enhance-ответа"
@@ -1062,7 +1245,10 @@ mod integration_tests {
 
         // Then
         match outcome {
-            ProcessingOutcome::Text(text) => {
+            ProcessingOutcome::Text {
+                text,
+                warning: None,
+            } => {
                 assert_eq!(text, "raw dictation text");
             }
             other => panic!("ожидался Text, получено: {other:?}"),
@@ -1178,11 +1364,9 @@ mod integration_tests {
 
         // Then
         match outcome {
-            ProcessingOutcome::Error(msg) => {
-                assert!(
-                    msg.contains("Transcription failed"),
-                    "ошибка должна содержать 'Transcription failed': {msg}"
-                );
+            ProcessingOutcome::Error(issue) => {
+                assert_eq!(issue.title, "Transcription failed");
+                assert!(issue.detail.contains("HTTP 401"));
             }
             other => panic!("expected Error, got: {other:?}"),
         }

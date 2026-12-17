@@ -2,11 +2,95 @@ use std::sync::atomic::Ordering;
 
 use tauri::{AppHandle, Manager, Runtime};
 
+use crate::api::ApiError;
 use crate::pipeline::PipelineState;
 use crate::state::AppState;
+use crate::stt::SttError;
 
 const TITLE: &str = "VoiceDictator";
 const ERROR_TITLE: &str = "VoiceDictator - Error";
+
+/// В интерфейс передаём только категорию и безопасную причину, без текста
+/// текущей диктовки и произвольных полей ответа API.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct DictationIssue {
+    pub title: &'static str,
+    pub detail: String,
+    action: Option<ApiAction>,
+    #[serde(skip)]
+    pub(crate) rejected_key: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ApiAction {
+    Billing,
+    Limits,
+    Keys,
+    Project,
+}
+
+impl DictationIssue {
+    pub(crate) fn local(title: &'static str, detail: &'static str) -> Self {
+        Self {
+            title,
+            detail: detail.into(),
+            action: None,
+            rejected_key: false,
+        }
+    }
+
+    fn api(title: &'static str, error: ApiError) -> Self {
+        let action = match error {
+            ApiError::CreditBalanceExhausted
+            | ApiError::InsufficientQuota
+            | ApiError::Http { status: 429 } => Some(ApiAction::Billing),
+            ApiError::OrganizationSpendLimit
+            | ApiError::OrganizationUsageLimit
+            | ApiError::BillingHardLimit => Some(ApiAction::Limits),
+            ApiError::ApiKeySpendLimit => Some(ApiAction::Keys),
+            ApiError::ProjectSpendLimit => Some(ApiAction::Project),
+            _ => None,
+        };
+        Self {
+            title,
+            detail: error.to_string(),
+            action,
+            rejected_key: matches!(error, ApiError::AuthFailed | ApiError::InvalidKey),
+        }
+    }
+
+    pub(crate) fn rejected_key() -> Self {
+        Self {
+            rejected_key: true,
+            ..Self::local(
+                "API key rejected",
+                "Replace the saved key in Settings or check it again.",
+            )
+        }
+    }
+
+    pub(crate) fn no_speech() -> Self {
+        Self::local("No speech detected", "Check your microphone and try again.")
+    }
+
+    pub(crate) fn transcription(error: SttError) -> Self {
+        const TITLE: &str = "Transcription failed";
+        match error {
+            SttError::Api(e) => Self::api(TITLE, e),
+            SttError::WorkerFailed => {
+                Self::local(TITLE, "Processing stopped. Try recording again.")
+            }
+            SttError::EncodingFailed(_) => {
+                Self::local(TITLE, "Could not encode audio. Try recording again.")
+            }
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        format!("{}: {}", self.title, self.detail)
+    }
+}
 
 #[cfg(target_os = "macos")]
 const MANUAL_PASTE: &str = "Text is on the clipboard. Press Cmd+V to paste.";
@@ -49,11 +133,53 @@ pub(crate) fn notify_settings_warning<R: Runtime>(app: &AppHandle<R>, message: &
     send_notification(app, TITLE, message);
 }
 
-/// Выбирает одно уведомление по фактическому исходу доставки.
-pub(crate) fn notify_delivery<R: Runtime>(app: &AppHandle<R>, outcome: DeliveryOutcome) {
-    if let Some((title, body)) = delivery_message(outcome, notifications_enabled(app)) {
-        send_notification(app, title, body);
+/// Отказ доставки важнее предупреждения о правке. Отмена не публикует
+/// предупреждение о тексте, который пользователь решил не отправлять.
+pub(crate) fn delivery_issue(
+    outcome: DeliveryOutcome,
+    warning: Option<ApiError>,
+) -> Option<DictationIssue> {
+    match outcome {
+        DeliveryOutcome::Cancelled => None,
+        DeliveryOutcome::ResultFailed
+        | DeliveryOutcome::RestoreFailed
+        | DeliveryOutcome::RestoreAndResultFailed => delivery_message(outcome, true)
+            .map(|(_, body)| DictationIssue::local("Text delivery error", body)),
+        _ => warning.map(|error| DictationIssue::api("Text enhancement failed", error)),
     }
+}
+
+/// Отправляет ровно одно итоговое сообщение, в том числе при отказе правки.
+pub(crate) fn notify_delivery<R: Runtime>(
+    app: &AppHandle<R>,
+    outcome: DeliveryOutcome,
+    issue: Option<&DictationIssue>,
+) {
+    if let Some((title, body)) = result_message(outcome, notifications_enabled(app), issue) {
+        send_notification(app, title, &body);
+    }
+}
+
+fn result_message(
+    outcome: DeliveryOutcome,
+    show: bool,
+    issue: Option<&DictationIssue>,
+) -> Option<(&'static str, String)> {
+    let (title, body) = delivery_message(outcome, show || issue.is_some())?;
+    if let Some(issue) = issue.filter(|_| {
+        matches!(
+            outcome,
+            DeliveryOutcome::PasteSent
+                | DeliveryOutcome::ResultShown
+                | DeliveryOutcome::ClipboardOnly
+        )
+    }) {
+        return Some((
+            "VoiceDictator - Original transcript",
+            format!("{} {}", issue.message(), body),
+        ));
+    }
+    Some((title, body.to_owned()))
 }
 
 // Настройка зафиксирована при старте текущей диктовки.
@@ -100,6 +226,129 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcription_issue_should_point_settings_to_the_relevant_limit() {
+        let cases = [
+            (
+                ApiError::CreditBalanceExhausted,
+                "credits exhausted",
+                "billing",
+            ),
+            (ApiError::InsufficientQuota, "quota exceeded", "billing"),
+            (
+                ApiError::Http { status: 429 },
+                "Check credits and limits",
+                "billing",
+            ),
+            (ApiError::ApiKeySpendLimit, "Check key limits", "keys"),
+            (
+                ApiError::ProjectSpendLimit,
+                "Check project limits",
+                "project",
+            ),
+            (
+                ApiError::OrganizationSpendLimit,
+                "Check organization limits",
+                "limits",
+            ),
+            (
+                ApiError::OrganizationUsageLimit,
+                "Check organization limits",
+                "limits",
+            ),
+            (ApiError::BillingHardLimit, "Check billing limits", "limits"),
+        ];
+        for (error, hint, action) in cases {
+            let issue = DictationIssue::transcription(error.into());
+            assert!(issue.message().contains(hint), "{error:?}");
+            assert_eq!(
+                serde_json::to_value(&issue).unwrap(),
+                serde_json::json!({
+                    "title": "Transcription failed",
+                    "detail": error.to_string(),
+                    "action": action,
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_errors_should_not_suggest_payment_or_expose_private_details() {
+        let cases = [
+            (ApiError::AuthFailed.into(), "HTTP 401"),
+            (
+                ApiError::RateLimited { retry_after_sec: 5 }.into(),
+                "retry after 5s",
+            ),
+            (
+                SttError::EncodingFailed("TEST-PRIVATE-KEY".into()),
+                "encode audio",
+            ),
+        ];
+        for (error, hint) in cases {
+            let issue = DictationIssue::transcription(error);
+            let payload = serde_json::to_value(&issue).unwrap();
+            assert_eq!(payload.get("action"), Some(&serde_json::Value::Null));
+            assert!(issue.message().contains(hint));
+            let message = payload.to_string().to_lowercase();
+            for forbidden in ["billing", "credits", "payment", "test-private-key"] {
+                assert!(!message.contains(forbidden));
+            }
+        }
+    }
+
+    #[test]
+    fn enhancement_warning_should_include_the_actual_delivery_in_one_message() {
+        for (outcome, instruction) in [
+            (DeliveryOutcome::ClipboardOnly, MANUAL_PASTE),
+            (DeliveryOutcome::PasteSent, "Paste command sent"),
+            (
+                DeliveryOutcome::ResultShown,
+                "Copy your text from the Result window.",
+            ),
+        ] {
+            let issue = delivery_issue(outcome, Some(ApiError::CreditBalanceExhausted)).unwrap();
+            assert_eq!(issue.title, "Text enhancement failed");
+            assert_eq!(serde_json::to_value(&issue).unwrap()["action"], "billing");
+            for show in [false, true] {
+                let (title, body) = result_message(outcome, show, Some(&issue)).unwrap();
+                assert_eq!(title, "VoiceDictator - Original transcript");
+                assert_eq!(body, format!("{} {instruction}", issue.message()));
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_and_delivery_errors_should_supersede_enhancement_warnings() {
+        let warning = Some(ApiError::CreditBalanceExhausted);
+        let cancelled = DeliveryOutcome::Cancelled;
+        let issue = delivery_issue(cancelled, warning);
+        assert_eq!(issue, None);
+        assert_eq!(result_message(cancelled, false, issue.as_ref()), None);
+        assert_eq!(
+            result_message(cancelled, true, issue.as_ref()),
+            Some((TITLE, "Processing cancelled".to_owned()))
+        );
+
+        for outcome in [
+            DeliveryOutcome::ResultFailed,
+            DeliveryOutcome::RestoreFailed,
+            DeliveryOutcome::RestoreAndResultFailed,
+        ] {
+            let issue = delivery_issue(outcome, warning).unwrap();
+            assert_eq!(issue.title, "Text delivery error");
+            assert_eq!(issue.action, None);
+            let (_, expected) = delivery_message(outcome, true).unwrap();
+            assert_eq!(issue.detail, expected);
+            for show in [false, true] {
+                assert_eq!(
+                    result_message(outcome, show, Some(&issue)),
+                    Some((ERROR_TITLE, expected.to_owned()))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn state_changes_should_only_announce_recording_start_when_enabled() {
         let states = [
             AppState::Idle,
@@ -137,12 +386,18 @@ mod tests {
             (DeliveryOutcome::Cancelled, TITLE, "Processing cancelled"),
         ];
         for (outcome, title, body) in cases {
+            let issue = delivery_issue(outcome, None);
+            assert_eq!(issue, None);
             assert_eq!(
-                delivery_message(outcome, true),
-                Some((title, body)),
+                result_message(outcome, true, issue.as_ref()),
+                Some((title, body.to_owned())),
                 "{outcome:?}"
             );
-            assert_eq!(delivery_message(outcome, false), None, "{outcome:?}");
+            assert_eq!(
+                result_message(outcome, false, issue.as_ref()),
+                None,
+                "{outcome:?}"
+            );
         }
     }
 
