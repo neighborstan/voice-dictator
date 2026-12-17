@@ -3,6 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import "../controls.css";
 
   const AUTO_CLOSE_SECONDS = 10;
 
@@ -140,7 +141,7 @@
   {#if loadStatus === "failed"}
     <div class="error" role="alert">
       Could not load the latest result. {text ? "The previous text is still shown." : ""}
-      <button onclick={loadText}>Retry</button>
+      <button class="btn btn-small" onclick={loadText}>Retry</button>
     </div>
   {/if}
   {#if listenFailed}
@@ -165,7 +166,7 @@
     padding: 16px;
     display: flex;
     flex-direction: column;
-    height: 100vh;
+    min-height: 100vh;
     box-sizing: border-box;
   }
 
@@ -173,40 +174,35 @@
     font-size: 16px;
     font-weight: 600;
     margin: 0 0 12px;
-    color: #333;
   }
 
   .text-area {
-    flex: 1;
+    flex: 1 1 auto;
+    min-height: 5em;
     width: 100%;
     resize: none;
-    border: 1px solid #ccc;
+    border: 1px solid var(--border);
     border-radius: 4px;
     padding: 10px;
     font-size: 14px;
     line-height: 1.5;
     font-family: inherit;
-    background: #fafafa;
+    background: var(--field);
     box-sizing: border-box;
-    color: #333;
-  }
-
-  .text-area:focus {
-    outline: none;
-    border-color: #4a9eff;
-    box-shadow: 0 0 0 2px rgba(74, 158, 255, 0.2);
+    color: var(--text);
   }
 
   .controls {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 12px;
   }
 
   .auto-close {
     margin-top: 8px;
-    font-size: 12px;
-    color: #888;
+    font-size: 13px;
+    color: var(--muted);
   }
 
   .auto-close label {
@@ -216,42 +212,32 @@
     cursor: pointer;
   }
 
-  .btn {
-    padding: 8px 16px;
-    border: 1px solid transparent;
-    border-radius: 4px;
-    cursor: pointer;
-    font-size: 13px;
-    font-weight: 500;
-    transition: background 0.15s;
-  }
-
-  .btn-primary {
-    background: #4a9eff;
-    color: white;
-  }
-
-  .btn-primary:hover {
-    background: #3a8eef;
-  }
-
-  .btn-secondary {
-    background: #f0f0f0;
-    color: #333;
-    border-color: #ccc;
-  }
-
-  .btn-secondary:hover {
-    background: #e4e4e4;
-  }
-
   .error {
     margin-top: 8px;
     padding: 6px 10px;
-    background: #fff0f0;
-    color: #c00;
-    border: 1px solid #fcc;
+    background: var(--error-bg);
+    color: var(--error);
+    border: 1px solid var(--error);
     border-radius: 4px;
-    font-size: 12px;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+
+  @media (max-height: 240px) {
+    .result {
+      padding: 10px 12px;
+    }
+
+    h2 {
+      margin-bottom: 6px;
+    }
+
+    .text-area {
+      padding: 6px 8px;
+    }
+
+    .controls {
+      margin-top: 8px;
+    }
   }
 </style>

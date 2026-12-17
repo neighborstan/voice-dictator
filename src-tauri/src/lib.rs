@@ -14,54 +14,55 @@ mod tray;
 #[allow(dead_code, unused_imports)]
 mod vad;
 
-use std::sync::Mutex;
-
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::config::schema::AppConfig;
+use crate::config::settings::Settings;
 use crate::pipeline::{PipelineState, ResultText};
 use crate::state::{AppEvent, AppState, SharedAppState};
 
 // --- Tauri commands ---
 
-/// Возвращает текущий конфиг приложения.
 #[tauri::command]
-fn get_config(config: tauri::State<'_, Mutex<AppConfig>>) -> Result<AppConfig, String> {
-    let cfg = config.lock().expect("config mutex poisoned").clone();
-    Ok(cfg)
+fn get_config(settings: tauri::State<'_, Settings>) -> AppConfig {
+    settings.current()
 }
 
-/// Сохраняет обновленный конфиг (файл + in-memory state).
 #[tauri::command]
-fn save_config(
-    updated_config: AppConfig,
-    config_state: tauri::State<'_, Mutex<AppConfig>>,
-    shared_state: tauri::State<'_, SharedAppState>,
-) -> Result<(), String> {
-    if config_state.lock().expect("config mutex poisoned").hotkey != updated_config.hotkey {
-        shared_state.ensure_hotkey_change_allowed()?;
-    }
-    config::storage::save_config(&updated_config).map_err(|e| e.to_string())?;
-    shared_state.set_recording_mode(updated_config.recording_mode.clone());
-    *config_state.lock().expect("config mutex poisoned") = updated_config;
-    Ok(())
-}
-
-/// Сбрасывает конфиг в дефолтные значения, возвращает новый конфиг.
-#[tauri::command]
-fn reset_config(
-    config_state: tauri::State<'_, Mutex<AppConfig>>,
-    shared_state: tauri::State<'_, SharedAppState>,
+async fn save_config(
+    app: AppHandle,
+    updated_config: serde_json::Value,
 ) -> Result<AppConfig, String> {
-    let defaults = AppConfig::default();
-    if config_state.lock().expect("config mutex poisoned").hotkey != defaults.hotkey {
-        shared_state.ensure_hotkey_change_allowed()?;
-    }
-    config::storage::save_config(&defaults).map_err(|e| e.to_string())?;
-    shared_state.set_recording_mode(defaults.recording_mode.clone());
-    *config_state.lock().expect("config mutex poisoned") = defaults.clone();
-    Ok(defaults)
+    apply_settings(app, config::settings::from_command(updated_config)?).await
+}
+
+#[tauri::command]
+async fn reset_config(app: AppHandle) -> Result<AppConfig, String> {
+    apply_settings(app, AppConfig::default()).await
+}
+
+/// Операции выполняются целиком на главном потоке, как события клавиш
+/// и трея. Не ждём ответ плагина с блокировкой настроек в рабочем потоке.
+async fn apply_settings(app: AppHandle, desired: AppConfig) -> Result<AppConfig, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let settings = handle.state::<Settings>();
+        let shared = handle.state::<SharedAppState>();
+        let result = settings.apply(&shared, &handle, desired, |config| {
+            config::storage::save_config(config).map_err(|error| error.to_string())
+        });
+        let _ = send.send(result.map(|warning| {
+            if let Some(message) = warning {
+                notifications::notify_settings_warning(&handle, message);
+            }
+            settings.current()
+        }));
+    })
+    .map_err(|_| "Could not start saving settings.")?;
+    receive
+        .await
+        .map_err(|_| "Could not confirm settings were saved.")?
 }
 
 /// Проверяет наличие API-ключа в OS keychain.
@@ -83,14 +84,9 @@ fn save_api_key(key: String) -> Result<(), String> {
 #[tauri::command]
 async fn validate_api_key(
     key: String,
-    config: tauri::State<'_, Mutex<AppConfig>>,
+    settings: tauri::State<'_, Settings>,
 ) -> Result<bool, String> {
-    let base_url = config
-        .lock()
-        .expect("config mutex poisoned")
-        .api_base_url
-        .clone();
-
+    let base_url = settings.current().api_base_url;
     check_key(&base_url, &key).await
 }
 
@@ -118,17 +114,6 @@ fn get_result_text(result: tauri::State<'_, ResultText>) -> Option<String> {
 #[tauri::command]
 fn copy_to_clipboard(result: tauri::State<'_, ResultText>, text: String) -> Result<(), String> {
     result.copy(text)
-}
-
-/// Перерегистрирует глобальный хоткей (unregister all + register new).
-#[tauri::command]
-fn update_hotkey(app: AppHandle, hotkey_str: String) -> Result<(), String> {
-    app.state::<SharedAppState>()
-        .ensure_hotkey_change_allowed()?;
-    app.global_shortcut()
-        .unregister_all()
-        .map_err(|e| format!("Failed to unregister hotkeys: {}", e))?;
-    hotkey::register_hotkey(&app, &hotkey_str)
 }
 
 // --- Settings window ---
@@ -210,12 +195,7 @@ pub(crate) fn dispatch_and_update<R: Runtime>(app: &AppHandle<R>, event: AppEven
 fn handle_transition_side_effects<R: Runtime>(app: &AppHandle<R>, old: AppState, new: AppState) {
     match (old, new) {
         (AppState::Idle, AppState::Recording) => {
-            let config = app
-                .state::<Mutex<AppConfig>>()
-                .lock()
-                .expect("config mutex poisoned")
-                .clone();
-            pipeline::start_recording(app, config);
+            pipeline::start_recording(app, app.state::<Settings>().current());
         }
         (AppState::Recording, AppState::Transcribing) => {
             pipeline::stop_recording(app);
@@ -237,13 +217,13 @@ pub fn run() {
     let config::storage::LoadedConfig {
         config: app_config,
         api_base_restored,
+        warning,
     } = config::storage::load_config().unwrap_or_else(|e| {
         tracing::error!(error = %e, "failed to load config, using defaults");
         Default::default()
     });
 
     let recording_mode = app_config.recording_mode.clone();
-    let hotkey_str = app_config.hotkey.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -254,7 +234,7 @@ pub fn run() {
                 .build(),
         )
         .manage(SharedAppState::new(recording_mode))
-        .manage(Mutex::new(app_config))
+        .manage(Settings::new(app_config))
         .manage(PipelineState::new())
         .manage(ResultText::default())
         .invoke_handler(tauri::generate_handler![
@@ -264,7 +244,6 @@ pub fn run() {
             get_has_api_key,
             save_api_key,
             validate_api_key,
-            update_hotkey,
             get_result_text,
             copy_to_clipboard,
         ])
@@ -274,18 +253,15 @@ pub fn run() {
                 notifications::notify_address_restored(app.handle());
             }
 
-            if let Err(e) = hotkey::register_hotkey(app.handle(), &hotkey_str) {
-                tracing::error!(error = %e, "failed to register hotkey, tray menu is available as fallback");
-                let config_path = crate::config::storage::config_dir()
-                    .map(|d| d.join("config.json").display().to_string())
-                    .unwrap_or_else(|_| "<config dir unknown>".to_string());
+            if let Some(message) = warning {
+                notifications::notify_settings_warning(app.handle(), &message);
+            }
+
+            if let Err(error) = app.state::<Settings>().register_initial(app.handle()) {
+                tracing::warn!(%error, "hotkey unavailable, use tray menu");
                 notifications::notify_error(
                     app.handle(),
-                    &format!(
-                        "Failed to register hotkey: {}. Use tray menu instead. \
-                         Change hotkey in: {}",
-                        e, config_path
-                    ),
+                    &format!("{error} Open Settings from the tray to try again."),
                 );
             }
 

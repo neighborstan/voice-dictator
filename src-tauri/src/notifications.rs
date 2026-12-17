@@ -45,6 +45,10 @@ pub(crate) fn notify_address_restored<R: Runtime>(app: &AppHandle<R>) {
     );
 }
 
+pub(crate) fn notify_settings_warning<R: Runtime>(app: &AppHandle<R>, message: &str) {
+    send_notification(app, TITLE, message);
+}
+
 /// Выбирает одно уведомление по фактическому исходу доставки.
 pub(crate) fn notify_delivery<R: Runtime>(app: &AppHandle<R>, outcome: DeliveryOutcome) {
     if let Some((title, body)) = delivery_message(outcome, notifications_enabled(app)) {

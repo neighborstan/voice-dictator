@@ -1,35 +1,60 @@
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+use crate::config::settings::Settings;
 use crate::state::SharedAppState;
 
-/// Регистрирует глобальный хоткей из строки конфига.
-///
-/// При ошибке парсинга или регистрации возвращает описание проблемы.
-/// Приложение продолжит работать через tray-меню (fallback).
-pub fn register_hotkey<R: Runtime>(app: &AppHandle<R>, hotkey_str: &str) -> Result<(), String> {
-    let shortcut: Shortcut = hotkey_str
+pub(crate) fn parse_hotkey(value: &str) -> Result<Shortcut, String> {
+    let shortcut: Shortcut = value
+        .trim()
         .parse()
-        .map_err(|e| format!("invalid hotkey \"{}\": {}", hotkey_str, e))?;
-
-    app.global_shortcut()
-        .register(shortcut)
-        .map_err(|e| format!("failed to register hotkey \"{}\": {}", hotkey_str, e))?;
-
-    tracing::info!(hotkey = %hotkey_str, "global hotkey registered");
-    Ok(())
+        .map_err(|_| "Invalid hotkey. Try a combination such as Ctrl+Shift+S.".to_string())?;
+    // global-hotkey 0.7.0 регистрирует NumpadEqual как VK_E на Windows.
+    #[cfg(windows)]
+    if shortcut.key == tauri_plugin_global_shortcut::Code::NumpadEqual {
+        return Err("Numpad Equal is not supported on Windows. Choose another key.".into());
+    }
+    Ok(shortcut)
 }
 
-/// Передаёт оба события клавиш в ту же очередь, что и команды трея и таймера.
+/// Тестовый регистратор работает в памяти и не захватывает клавиши ОС.
+pub(crate) trait Registrar {
+    fn register(&self, shortcut: Shortcut) -> Result<(), String>;
+    fn unregister(&self, shortcut: Shortcut) -> Result<(), String>;
+}
+
+impl<R: Runtime> Registrar for AppHandle<R> {
+    fn register(&self, shortcut: Shortcut) -> Result<(), String> {
+        self.global_shortcut().register(shortcut).map_err(|_| {
+            "Could not register the hotkey. It may already be in use. Try another combination."
+                .into()
+        })
+    }
+
+    fn unregister(&self, shortcut: Shortcut) -> Result<(), String> {
+        self.global_shortcut()
+            .unregister(shortcut)
+            .map_err(|_| "The system could not release the hotkey.".into())
+    }
+}
+
+/// Плагин вызывает обработчик под своей блокировкой. Не обращаемся к его
+/// реестру из callback. Активность сочетания проверяем и при приёме, и при
+/// обработке события. Отпускание в Windows приходит из отдельного потока.
 pub fn on_shortcut_event<R: Runtime>(
     app: &AppHandle<R>,
-    _shortcut: &Shortcut,
+    shortcut: &Shortcut,
     event: tauri_plugin_global_shortcut::ShortcutEvent,
 ) {
-    // В Windows уведомление об отпускании приходит из другого потока.
+    let Some(binding) = app.state::<Settings>().binding_for(*shortcut) else {
+        return;
+    };
     let handle = app.clone();
     let pressed = event.state == ShortcutState::Pressed;
     if let Err(error) = app.run_on_main_thread(move || {
+        if !handle.state::<Settings>().is_current(&binding) {
+            return;
+        }
         let shared = handle.state::<SharedAppState>();
         if let Some(command) = shared.hotkey_event(pressed) {
             tracing::debug!(event = ?command, "hotkey event dispatched");
