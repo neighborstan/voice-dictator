@@ -15,7 +15,7 @@ pub(crate) enum StopReason {
 }
 
 /// Результат единственного завершения захвата.
-#[derive(Debug)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Captured {
     pub samples: Vec<f32>,
     pub format: CaptureFormat,

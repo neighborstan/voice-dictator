@@ -1,12 +1,9 @@
 use std::time::Duration;
 
-use reqwest::header;
-use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::{validate_enhancement, EnhanceError, EnhanceProvider, Result, ValidationResult};
-
-const USER_AGENT: &str = "VoiceDictator/0.1.0";
+use crate::api::ApiClient;
 
 /// Максимум повторных попыток при rate limiting (429).
 const MAX_RATE_LIMIT_RETRIES: u32 = 5;
@@ -39,31 +36,29 @@ do NOT shorten or expand. Return only the corrected text, nothing else.";
 /// Выполняет `POST /v1/responses` с системным промптом для пост-обработки текста.
 /// Поддерживает retry с exponential backoff и обработку rate limiting (429).
 pub struct OpenAiEnhancer {
-    client: reqwest::Client,
-    base_url: String,
-    api_key: String,
+    client: ApiClient,
     model: String,
     retry_count: u32,
     read_timeout: Duration,
 }
 
 #[derive(Serialize)]
-struct ResponsesRequest {
-    model: String,
-    instructions: String,
-    input: String,
+struct ResponsesRequest<'a> {
+    model: &'a str,
+    instructions: &'a str,
+    input: &'a str,
     reasoning: ReasoningParam,
     text: TextParam,
 }
 
 #[derive(Serialize)]
 struct ReasoningParam {
-    effort: String,
+    effort: &'static str,
 }
 
 #[derive(Serialize)]
 struct TextParam {
-    verbosity: String,
+    verbosity: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -94,9 +89,6 @@ struct OutputItem {
     /// Тип элемента вывода (например: "message", "reasoning").
     #[serde(rename = "type", default)]
     r#type: String,
-    /// Статус обработки (например: "completed", "in_progress").
-    #[serde(default)]
-    status: String,
     /// Блоки содержимого. Присутствуют только у items типа "message".
     #[serde(default)]
     content: Vec<ContentBlock>,
@@ -115,7 +107,7 @@ struct ContentBlock {
 impl OpenAiEnhancer {
     /// Создает клиент OpenAI Responses API.
     ///
-    /// - `base_url` - базовый URL API (например "https://api.openai.com"), слеш в конце убирается
+    /// - `base_url` - доверенный адрес API, проверяется до передачи ключа
     /// - `api_key` - Bearer-токен
     /// - `model` - модель из конфига
     /// - `connect_timeout` - таймаут установки соединения
@@ -129,16 +121,8 @@ impl OpenAiEnhancer {
         read_timeout: Duration,
         retry_count: u32,
     ) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(connect_timeout)
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| EnhanceError::Network(e.to_string()))?;
-
         Ok(Self {
-            client,
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.to_string(),
+            client: ApiClient::new(base_url, api_key, connect_timeout)?,
             model: model.to_string(),
             retry_count,
             read_timeout,
@@ -159,13 +143,12 @@ impl OpenAiEnhancer {
 
     /// Улучшение текста с retry и rate limiting.
     async fn do_enhance(&self, raw_text: &str, language: Option<&str>) -> Result<String> {
-        let url = format!("{}/v1/responses", self.base_url);
         let instructions = build_instructions(language);
         let mut retries_left = self.retry_count;
         let mut rate_limit_retries: u32 = 0;
 
         loop {
-            match self.send_request(&url, &instructions, raw_text).await {
+            match self.send_request(&instructions, raw_text).await {
                 Ok(enhanced) => {
                     return match validate_enhancement(raw_text, &enhanced) {
                         ValidationResult::Ok(text) | ValidationResult::Fallback(text) => Ok(text),
@@ -174,11 +157,15 @@ impl OpenAiEnhancer {
                 Err(EnhanceError::RateLimited { retry_after_sec }) => {
                     rate_limit_retries += 1;
                     if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
-                        tracing::warn!("Enhance rate limit retries exhausted, returning raw text");
+                        tracing::warn!(
+                            status = 429,
+                            "Enhance rate limit retries exhausted, returning raw text"
+                        );
                         return Ok(raw_text.to_string());
                     }
                     tracing::warn!(
-                        "API rate limited, waiting {retry_after_sec}s \
+                        status = 429,
+                        "Enhance rate limited, waiting {retry_after_sec}s \
                          (attempt {rate_limit_retries}/{MAX_RATE_LIMIT_RETRIES})"
                     );
                     tokio::time::sleep(Duration::from_secs(retry_after_sec)).await;
@@ -188,16 +175,16 @@ impl OpenAiEnhancer {
                     if matches!(e, EnhanceError::Timeout) {
                         tracing::warn!(
                             timeout_sec = self.read_timeout.as_secs(),
-                            "Enhance timed out (server is slow), returning raw text"
+                            "Enhance timed out, returning raw text"
                         );
                     } else {
-                        tracing::warn!("Enhance failed (non-retryable): {e}, returning raw text");
+                        tracing::warn!(error = %e, "Enhance failed, returning raw text");
                     }
                     return Ok(raw_text.to_string());
                 }
                 Err(e) => {
                     if retries_left == 0 {
-                        tracing::warn!("Enhance retries exhausted: {e}, returning raw text");
+                        tracing::warn!(error = %e, "Enhance retries exhausted, returning raw text");
                         return Ok(raw_text.to_string());
                     }
                     let attempt = self.retry_count - retries_left;
@@ -206,7 +193,8 @@ impl OpenAiEnhancer {
                         .unwrap_or(MAX_BACKOFF_SEC)
                         .min(MAX_BACKOFF_SEC);
                     tracing::warn!(
-                        "Enhance request failed (retry {}/{}), backoff {backoff_sec}s: {e}",
+                        error = %e,
+                        "Enhance request failed (retry {}/{}), backoff {backoff_sec}s",
                         attempt + 1,
                         self.retry_count
                     );
@@ -224,81 +212,30 @@ impl OpenAiEnhancer {
     /// стоимость. При timeout нужно либо ждать дольше, либо fallback к raw.
     fn is_retryable(err: &EnhanceError) -> bool {
         match err {
-            EnhanceError::Network(_) => true,
-            EnhanceError::ApiError { status, .. } => *status >= 500,
+            EnhanceError::Network => true,
+            EnhanceError::Http { status } => *status >= 500,
             _ => false,
         }
     }
 
     /// Одиночный HTTP-запрос к Responses API.
-    async fn send_request(&self, url: &str, instructions: &str, input: &str) -> Result<String> {
+    async fn send_request(&self, instructions: &str, input: &str) -> Result<String> {
         let body = ResponsesRequest {
-            model: self.model.clone(),
-            instructions: instructions.to_string(),
-            input: input.to_string(),
+            model: &self.model,
+            instructions,
+            input,
             reasoning: ReasoningParam {
-                effort: REASONING_EFFORT.to_string(),
+                effort: REASONING_EFFORT,
             },
             text: TextParam {
-                verbosity: TEXT_VERBOSITY.to_string(),
+                verbosity: TEXT_VERBOSITY,
             },
         };
 
-        let response = self
+        let (resp, status) = self
             .client
-            .post(url)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.api_key))
-            .header(header::CONTENT_TYPE, "application/json")
-            .timeout(self.read_timeout)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    EnhanceError::Timeout
-                } else {
-                    EnhanceError::Network(e.to_string())
-                }
-            })?;
-
-        let status = response.status();
-
-        // Обработка статусов дублирует stt/openai.rs - осознанное решение:
-        // модули используют разные Error-типы и могут разойтись по логике.
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(EnhanceError::AuthFailed);
-        }
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5)
-                .clamp(1, 60);
-            return Err(EnhanceError::RateLimited {
-                retry_after_sec: retry_after,
-            });
-        }
-
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(EnhanceError::ApiError {
-                status: status.as_u16(),
-                message: body,
-            });
-        }
-
-        let body_text = response
-            .text()
-            .await
-            .map_err(|e| EnhanceError::InvalidResponse(e.to_string()))?;
-
-        tracing::debug!(status = %status, "enhance API response received");
-
-        let resp: ResponsesResponse = serde_json::from_str(&body_text)
-            .map_err(|e| EnhanceError::InvalidResponse(e.to_string()))?;
+            .enhance::<ResponsesResponse>(&body, self.read_timeout)
+            .await?;
 
         if let Some(usage) = &resp.usage {
             let reasoning = usage
@@ -314,53 +251,14 @@ impl OpenAiEnhancer {
             );
         }
 
-        {
-            let item_types = resp
-                .output
-                .iter()
-                .map(|i| i.r#type.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let item_statuses = resp
-                .output
-                .iter()
-                .map(|i| i.status.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let content_types = resp
-                .output
-                .iter()
-                .flat_map(|i| i.content.iter())
-                .map(|c| c.r#type.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let text_lens = resp
-                .output
-                .iter()
-                .flat_map(|i| i.content.iter())
-                .filter(|c| !c.text.is_empty())
-                .map(|c| c.text.len().to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let (in_tokens, out_tokens) = resp
-                .usage
-                .as_ref()
-                .map(|u| (u.input_tokens, u.output_tokens))
-                .unwrap_or((0, 0));
-            tracing::debug!(
-                "enhance response: items={} item_types=[{}] item_statuses=[{}] \
-                 content_types=[{}] text_lens=[{}] usage_in={} usage_out={}",
-                resp.output.len(),
-                item_types,
-                item_statuses,
-                content_types,
-                text_lens,
-                in_tokens,
-                out_tokens
-            );
-        }
-
-        extract_output_text(&resp)
+        let text = extract_output_text(&resp, status)?;
+        tracing::debug!(
+            status,
+            items = resp.output.len(),
+            text_bytes = text.len(),
+            "enhance API response received"
+        );
+        Ok(text)
     }
 }
 
@@ -382,7 +280,7 @@ fn build_instructions(language: Option<&str>) -> String {
 ///
 /// Берёт только items с `type == "message"` и content-блоки с `type == "output_text"`,
 /// чтобы не включать reasoning-traces и служебные элементы в финальный текст.
-fn extract_output_text(resp: &ResponsesResponse) -> Result<String> {
+fn extract_output_text(resp: &ResponsesResponse, status: u16) -> Result<String> {
     let text: String = resp
         .output
         .iter()
@@ -393,9 +291,7 @@ fn extract_output_text(resp: &ResponsesResponse) -> Result<String> {
         .collect();
 
     if text.trim().is_empty() {
-        return Err(EnhanceError::InvalidResponse(
-            "empty output text in response".to_string(),
-        ));
+        return Err(EnhanceError::InvalidResponse { status });
     }
 
     Ok(text)
@@ -419,8 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn client_should_trim_trailing_slash_from_base_url() {
-        // Given / When
+    fn client_should_accept_the_trusted_base_url_with_a_trailing_slash() {
         let client = OpenAiEnhancer::new(
             "https://api.openai.com/",
             "test-key",
@@ -428,11 +323,8 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(15),
             3,
-        )
-        .unwrap();
-
-        // Then
-        assert_eq!(client.base_url, "https://api.openai.com");
+        );
+        assert!(client.is_ok());
     }
 
     #[test]
@@ -456,7 +348,6 @@ mod tests {
     fn from_config_should_use_config_values() {
         // Given
         let config = crate::config::schema::AppConfig {
-            api_base_url: "https://custom.api.com".to_string(),
             enhance_model: "custom-enhance".to_string(),
             connect_timeout_sec: 10,
             read_timeout_enhance_sec: 30,
@@ -468,17 +359,32 @@ mod tests {
         let client = OpenAiEnhancer::from_config(&config, "api-key-123").unwrap();
 
         // Then
-        assert_eq!(client.base_url, "https://custom.api.com");
         assert_eq!(client.model, "custom-enhance");
         assert_eq!(client.retry_count, 5);
         assert_eq!(client.read_timeout, Duration::from_secs(30));
     }
 
     #[test]
+    fn from_config_should_reject_an_untrusted_destination_before_sending_text() {
+        for endpoint in [
+            "https://api.openai.com.invalid",
+            "http://api.openai.com",
+            "https://api.openai.com:8443",
+        ] {
+            let config = crate::config::schema::AppConfig {
+                api_base_url: endpoint.into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                OpenAiEnhancer::from_config(&config, "test-api-key"),
+                Err(EnhanceError::UntrustedEndpoint)
+            ));
+        }
+    }
+
+    #[test]
     fn is_retryable_should_return_true_for_network_error() {
-        assert!(OpenAiEnhancer::is_retryable(&EnhanceError::Network(
-            "err".into()
-        )));
+        assert!(OpenAiEnhancer::is_retryable(&EnhanceError::Network));
     }
 
     #[test]
@@ -490,13 +396,11 @@ mod tests {
 
     #[test]
     fn is_retryable_should_return_true_for_5xx() {
-        assert!(OpenAiEnhancer::is_retryable(&EnhanceError::ApiError {
-            status: 500,
-            message: "internal error".into(),
+        assert!(OpenAiEnhancer::is_retryable(&EnhanceError::Http {
+            status: 500
         }));
-        assert!(OpenAiEnhancer::is_retryable(&EnhanceError::ApiError {
-            status: 503,
-            message: "unavailable".into(),
+        assert!(OpenAiEnhancer::is_retryable(&EnhanceError::Http {
+            status: 503
         }));
     }
 
@@ -507,9 +411,8 @@ mod tests {
 
     #[test]
     fn is_retryable_should_return_false_for_400() {
-        assert!(!OpenAiEnhancer::is_retryable(&EnhanceError::ApiError {
-            status: 400,
-            message: "bad request".into(),
+        assert!(!OpenAiEnhancer::is_retryable(&EnhanceError::Http {
+            status: 400
         }));
     }
 
@@ -554,7 +457,7 @@ mod tests {
         };
 
         // When
-        let result = extract_output_text(&resp);
+        let result = extract_output_text(&resp, 200);
 
         // Then
         assert_eq!(result.unwrap(), "Hello, world!");
@@ -581,7 +484,7 @@ mod tests {
         };
 
         // When
-        let result = extract_output_text(&resp);
+        let result = extract_output_text(&resp, 200);
 
         // Then
         assert_eq!(result.unwrap(), "Hello, world!");
@@ -596,12 +499,12 @@ mod tests {
         };
 
         // When
-        let result = extract_output_text(&resp);
+        let result = extract_output_text(&resp, 202);
 
         // Then
         assert!(matches!(
             result.unwrap_err(),
-            EnhanceError::InvalidResponse(_)
+            EnhanceError::InvalidResponse { status: 202 }
         ));
     }
 
@@ -620,12 +523,12 @@ mod tests {
         };
 
         // When
-        let result = extract_output_text(&resp);
+        let result = extract_output_text(&resp, 200);
 
         // Then
         assert!(matches!(
             result.unwrap_err(),
-            EnhanceError::InvalidResponse(_)
+            EnhanceError::InvalidResponse { status: 200 }
         ));
     }
 
@@ -651,7 +554,7 @@ mod tests {
         };
 
         // When
-        let result = extract_output_text(&resp);
+        let result = extract_output_text(&resp, 200);
 
         // Then
         assert_eq!(result.unwrap(), "Corrected text.");
@@ -669,7 +572,6 @@ mod tests {
                         r#type: "output_text".to_string(),
                         text: "internal reasoning trace".to_string(),
                     }],
-                    ..Default::default()
                 },
                 OutputItem {
                     r#type: "message".to_string(),
@@ -677,14 +579,13 @@ mod tests {
                         r#type: "output_text".to_string(),
                         text: "Final answer.".to_string(),
                     }],
-                    ..Default::default()
                 },
             ],
             usage: None,
         };
 
         // When
-        let result = extract_output_text(&resp);
+        let result = extract_output_text(&resp, 200);
 
         // Then: только message-item попадает в результат
         assert_eq!(result.unwrap(), "Final answer.");
@@ -716,7 +617,7 @@ mod tests {
         };
 
         // When
-        let result = extract_output_text(&resp);
+        let result = extract_output_text(&resp, 200);
 
         // Then
         assert_eq!(result.unwrap(), "Real output.");
@@ -848,6 +749,43 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn enhance_should_stop_at_a_redirect_on_the_first_attempt_or_a_retry() {
+        let recipient = MockServer::start().await;
+        let raw = "TEST-PRIVATE original text";
+        for (status, after_error) in [(307u16, false), (308, true)] {
+            let server = MockServer::start().await;
+            if after_error {
+                Mock::given(method("POST"))
+                    .and(path("/v1/responses"))
+                    .respond_with(ResponseTemplate::new(500).set_body_string("TEST-ECHO-500"))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            let destination = if after_error {
+                format!("{}/unexpected", recipient.uri())
+            } else {
+                "/unexpected".to_string()
+            };
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(
+                    ResponseTemplate::new(status).append_header("Location", destination.as_str()),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = create_test_client(&server.uri()).await;
+            assert_eq!(client.enhance(raw, None).await.unwrap(), raw);
+            let attempts = server.received_requests().await.unwrap();
+            assert_eq!(attempts.len(), if after_error { 2 } else { 1 });
+            assert!(recipient.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn enhance_should_return_raw_on_api_failure() {
         // Given: always 401
         let server = MockServer::start().await;
@@ -872,7 +810,8 @@ mod integration_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/responses"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("TEST-ECHO-500 my text here"))
+            .expect(3)
             .mount(&server)
             .await;
 
@@ -955,7 +894,8 @@ mod integration_tests {
             .mount(&server)
             .await;
 
-        let client = create_test_client(&server.uri()).await;
+        // Слеш в настройках не должен создавать двойной слеш в пути запроса.
+        let client = create_test_client(&format!("{}/", server.uri())).await;
 
         // When
         let result = client.do_enhance("test text", None).await;
@@ -1029,19 +969,50 @@ mod integration_tests {
         let instructions = build_instructions(None);
 
         // When
-        let result = client
-            .send_request(
-                &format!("{}/v1/responses", server.uri()),
-                &instructions,
-                "test input",
-            )
-            .await;
+        let result = client.send_request(&instructions, "test input").await;
 
         // Then: тип ошибки должен быть InvalidResponse для однозначной диагностики
         let err = result.unwrap_err();
         assert!(
-            matches!(err, EnhanceError::InvalidResponse(_)),
+            matches!(err, EnhanceError::InvalidResponse { status: 200 }),
             "ожидался InvalidResponse, получено: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn request_errors_should_keep_status_without_echoed_input_key_or_response() {
+        let input = "TEST-PRIVATE-INPUT";
+        for (status, marker) in [
+            (400u16, "TEST-ECHO-400"),
+            (500, "TEST-ECHO-500"),
+            (200, "TEST-DECODE-200"),
+        ] {
+            let server = MockServer::start().await;
+            // Строка вместо массива output может попасть в исходное сообщение ошибки serde.
+            let response = serde_json::json!({
+                "output": format!("{marker} {input} test-api-key")
+            });
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = create_test_client(&server.uri()).await;
+            let error = client.send_request(SYSTEM_PROMPT, input).await.unwrap_err();
+            let expected = if status == 200 {
+                EnhanceError::InvalidResponse { status }
+            } else {
+                EnhanceError::Http { status }
+            };
+            assert_eq!(error, expected);
+            for message in [error.to_string(), format!("{error:?}")] {
+                assert!(message.contains(&status.to_string()));
+                for private in [marker, input, "test-api-key"] {
+                    assert!(!message.contains(private));
+                }
+            }
+        }
     }
 }

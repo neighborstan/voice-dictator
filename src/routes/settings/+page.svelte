@@ -25,7 +25,7 @@
     debug_save_audio: boolean;
   }
 
-  type ApiKeyStatus = "idle" | "checking" | "valid" | "invalid";
+  type ApiKeyStatus = "idle" | "checking" | "valid" | "invalid" | "error";
   type SaveStatus = "idle" | "saving" | "saved" | "error";
 
   let config = $state<AppConfig | null>(null);
@@ -33,6 +33,8 @@
   let apiKeyInput = $state("");
   let editingApiKey = $state(false);
   let apiKeyStatus = $state<ApiKeyStatus>("idle");
+  let apiKeyError = $state("");
+  let validationRevision = 0;
   let saveStatus = $state<SaveStatus>("idle");
   let statusMessage = $state("");
   let isOnboarding = $state(false);
@@ -54,17 +56,26 @@
     }
   });
 
+  function resetKeyCheck() {
+    validationRevision++;
+    apiKeyStatus = "idle";
+    apiKeyError = "";
+  }
+
   async function validateApiKey() {
     const key = apiKeyInput.trim();
-    if (!key) return;
+    if (!key || apiKeyStatus === "checking") return;
+    const revision = ++validationRevision;
     apiKeyStatus = "checking";
-    statusMessage = "";
+    apiKeyError = "";
     try {
       const valid = await invoke<boolean>("validate_api_key", { key });
+      if (revision !== validationRevision) return;
       apiKeyStatus = valid ? "valid" : "invalid";
     } catch (e) {
-      apiKeyStatus = "invalid";
-      statusMessage = `Validation error: ${e}`;
+      if (revision !== validationRevision) return;
+      apiKeyStatus = "error";
+      apiKeyError = typeof e === "string" ? e : "API key check failed. Try again.";
     }
   }
 
@@ -76,7 +87,7 @@
       hasApiKey = true;
       editingApiKey = false;
       apiKeyInput = "";
-      apiKeyStatus = "idle";
+      resetKeyCheck();
       isOnboarding = false;
       showStatus("API key saved", "saved");
     } catch (e) {
@@ -176,6 +187,7 @@
             id="api-key"
             type="password"
             bind:value={apiKeyInput}
+            oninput={resetKeyCheck}
             placeholder="sk-..."
             autocomplete="off"
             autofocus={isOnboarding}
@@ -202,7 +214,7 @@
               onclick={() => {
                 editingApiKey = false;
                 apiKeyInput = "";
-                apiKeyStatus = "idle";
+                resetKeyCheck();
               }}>Cancel</button
             >
           {/if}
@@ -210,7 +222,9 @@
         {#if apiKeyStatus === "valid"}
           <p class="status-text status-success">API key is valid</p>
         {:else if apiKeyStatus === "invalid"}
-          <p class="status-text status-error">API key is invalid</p>
+          <p class="status-text status-error" role="alert">API key is invalid (HTTP 401)</p>
+        {:else if apiKeyStatus === "error"}
+          <p class="status-text status-error" role="alert">{apiKeyError}</p>
         {/if}
       {/if}
     </section>

@@ -37,6 +37,14 @@ pub fn notify_error<R: Runtime>(app: &AppHandle<R>, message: &str) {
     send_notification(app, ERROR_TITLE, message);
 }
 
+pub(crate) fn notify_address_restored<R: Runtime>(app: &AppHandle<R>) {
+    send_notification(
+        app,
+        TITLE,
+        "The configured API address was not allowed. Restored https://api.openai.com.",
+    );
+}
+
 /// Выбирает одно уведомление по фактическому исходу доставки.
 pub(crate) fn notify_delivery<R: Runtime>(app: &AppHandle<R>, outcome: DeliveryOutcome) {
     if let Some((title, body)) = delivery_message(outcome, notifications_enabled(app)) {

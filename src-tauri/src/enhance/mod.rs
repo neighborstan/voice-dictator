@@ -1,28 +1,7 @@
 pub mod openai_responses;
 
 pub use self::openai_responses::OpenAiEnhancer;
-
-/// Ошибки модуля улучшения текста.
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum EnhanceError {
-    #[error("network error: {0}")]
-    Network(String),
-
-    #[error("authentication failed: check API key")]
-    AuthFailed,
-
-    #[error("rate limited, retry after {retry_after_sec}s")]
-    RateLimited { retry_after_sec: u64 },
-
-    #[error("request timeout")]
-    Timeout,
-
-    #[error("API error ({status}): {message}")]
-    ApiError { status: u16, message: String },
-
-    #[error("invalid response: {0}")]
-    InvalidResponse(String),
-}
+pub(crate) use crate::api::ApiError as EnhanceError;
 
 pub type Result<T> = std::result::Result<T, EnhanceError>;
 
@@ -38,7 +17,8 @@ pub trait EnhanceProvider: Send + Sync {
 }
 
 /// Результат валидации улучшенного текста.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum ValidationResult {
     /// Улучшенный текст прошел проверку.
     Ok(String),
@@ -258,21 +238,26 @@ mod tests {
     }
 
     #[test]
-    fn enhance_error_should_display_correctly() {
-        // Given / When / Then
-        let err = EnhanceError::Network("connection refused".into());
-        assert_eq!(err.to_string(), "network error: connection refused");
-
-        let err = EnhanceError::AuthFailed;
-        assert_eq!(err.to_string(), "authentication failed: check API key");
-
-        let err = EnhanceError::Timeout;
-        assert_eq!(err.to_string(), "request timeout");
-
-        let err = EnhanceError::ApiError {
-            status: 500,
-            message: "internal error".into(),
-        };
-        assert_eq!(err.to_string(), "API error (500): internal error");
+    fn enhance_error_should_preserve_the_stage_and_http_status() {
+        let cases = [
+            (EnhanceError::Network, "network error"),
+            (EnhanceError::Timeout, "request timeout"),
+            (
+                EnhanceError::AuthFailed,
+                "authentication failed (HTTP 401): check API key",
+            ),
+            (
+                EnhanceError::Http { status: 500 },
+                "API server error (HTTP 500)",
+            ),
+            (
+                EnhanceError::InvalidResponse { status: 200 },
+                "invalid response format (HTTP 200)",
+            ),
+        ];
+        for (error, message) in cases {
+            let app_error = crate::error::AppError::from(error);
+            assert_eq!(app_error.to_string(), format!("Enhance error: {message}"));
+        }
     }
 }

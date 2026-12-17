@@ -251,7 +251,7 @@ pub fn cancel_pipeline<R: Runtime>(app: &AppHandle<R>) {
 // --- Pipeline core ---
 
 /// Результат обработки аудио-pipeline (до вставки/доставки).
-#[derive(Debug)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum ProcessingOutcome {
     /// Текст готов к вставке или показу в окне результата.
     Text(String),

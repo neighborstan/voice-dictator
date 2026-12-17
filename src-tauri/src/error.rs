@@ -17,6 +17,7 @@ pub enum AppError {
     #[error("Enhance error: {0}")]
     Enhance(#[from] crate::enhance::EnhanceError),
 
+    #[cfg(any(windows, test))]
     #[error("Paste error: {0}")]
     Paste(#[from] crate::paste::PasteError),
 
@@ -76,7 +77,7 @@ mod tests {
     fn result_type_should_work_with_ok_and_err() {
         // Given / When
         let ok: Result<i32> = Ok(42);
-        let err: Result<i32> = Err(AppError::Stt(crate::stt::SttError::Timeout));
+        let err: Result<i32> = Err(AppError::Stt(crate::api::ApiError::Timeout.into()));
 
         // Then
         assert!(ok.is_ok());

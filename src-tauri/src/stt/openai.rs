@@ -1,13 +1,10 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::header;
-use reqwest::StatusCode;
 use serde::Deserialize;
 
-use super::{Result, SttError, SttProvider};
-
-const USER_AGENT: &str = "VoiceDictator/0.1.0";
+use super::{Result, SttProvider};
+use crate::api::{ApiClient, ApiError};
 
 /// Максимум повторных попыток при rate limiting (429).
 const MAX_RATE_LIMIT_RETRIES: u32 = 5;
@@ -20,9 +17,7 @@ const MAX_BACKOFF_SEC: u64 = 16;
 /// Выполняет `POST /v1/audio/transcriptions` с multipart-данными.
 /// Поддерживает retry с exponential backoff и обработку rate limiting (429).
 pub struct OpenAiSttClient {
-    client: reqwest::Client,
-    base_url: String,
-    api_key: String,
+    client: ApiClient,
     model: String,
     retry_count: u32,
     read_timeout: Duration,
@@ -36,12 +31,12 @@ struct TranscriptionResponse {
 impl OpenAiSttClient {
     /// Создает клиент OpenAI STT API.
     ///
-    /// - `base_url` - базовый URL (например "https://api.openai.com"), слеш в конце убирается
+    /// - `base_url` - адрес API, проверяемый общим клиентом
     /// - `api_key` - Bearer-токен
     /// - `model` - модель STT из конфига
     /// - `connect_timeout` - таймаут установки соединения
     /// - `read_timeout` - таймаут ожидания ответа
-    /// - `retry_count` - количество повторных попыток (0 = без retry)
+    /// - `retry_count` - повторы при сбоях сети и ответах 5xx, для 429 действует отдельный лимит
     pub fn new(
         base_url: &str,
         api_key: &str,
@@ -50,16 +45,8 @@ impl OpenAiSttClient {
         read_timeout: Duration,
         retry_count: u32,
     ) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(connect_timeout)
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| SttError::Network(e.to_string()))?;
-
         Ok(Self {
-            client,
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.to_string(),
+            client: ApiClient::new(base_url, api_key, connect_timeout)?,
             model: model.to_string(),
             retry_count,
             read_timeout,
@@ -80,31 +67,26 @@ impl OpenAiSttClient {
 
     /// Транскрипция с retry и rate limiting.
     async fn do_transcribe(&self, audio: &[u8], language: Option<&str>) -> Result<String> {
-        let url = format!("{}/v1/audio/transcriptions", self.base_url);
         let audio_bytes = Bytes::copy_from_slice(audio);
         let mut retries_left = self.retry_count;
         let mut rate_limit_retries: u32 = 0;
 
         loop {
-            match self.send_request(&url, audio_bytes.clone(), language).await {
+            match self.send_request(audio_bytes.clone(), language).await {
                 Ok(text) => return Ok(text),
-                Err(SttError::RateLimited { retry_after_sec }) => {
+                Err(e @ ApiError::RateLimited { retry_after_sec }) => {
                     rate_limit_retries += 1;
                     if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
-                        return Err(SttError::RateLimited { retry_after_sec });
+                        return Err(e.into());
                     }
                     tracing::warn!(
-                        "API rate limited, waiting {retry_after_sec}s \
+                        "STT rate limited (HTTP 429), waiting {retry_after_sec}s \
                          (attempt {rate_limit_retries}/{MAX_RATE_LIMIT_RETRIES})"
                     );
                     tokio::time::sleep(Duration::from_secs(retry_after_sec)).await;
-                    continue;
                 }
-                Err(e) if !Self::is_retryable(&e) => return Err(e),
+                Err(e) if retries_left == 0 || !Self::is_retryable(e) => return Err(e.into()),
                 Err(e) => {
-                    if retries_left == 0 {
-                        return Err(e);
-                    }
                     let attempt = self.retry_count - retries_left;
                     let backoff_sec = 1u64
                         .checked_shl(attempt)
@@ -123,25 +105,23 @@ impl OpenAiSttClient {
     }
 
     /// Определяет, стоит ли повторять запрос при данной ошибке.
-    fn is_retryable(err: &SttError) -> bool {
-        match err {
-            SttError::Network(_) | SttError::Timeout => true,
-            SttError::ApiError { status, .. } => *status >= 500,
-            _ => false,
-        }
+    fn is_retryable(err: ApiError) -> bool {
+        matches!(
+            err,
+            ApiError::Network | ApiError::Timeout | ApiError::Http { status: 500..=599 }
+        )
     }
 
     /// Одиночный HTTP-запрос транскрипции.
     async fn send_request(
         &self,
-        url: &str,
         audio: Bytes,
         language: Option<&str>,
-    ) -> Result<String> {
+    ) -> std::result::Result<String, ApiError> {
         let file_part = reqwest::multipart::Part::stream(audio)
             .file_name("audio.ogg")
             .mime_str("audio/ogg")
-            .map_err(|e| SttError::Network(e.to_string()))?;
+            .map_err(|_| ApiError::Request)?;
 
         let mut form = reqwest::multipart::Form::new()
             .text("model", self.model.clone())
@@ -154,55 +134,10 @@ impl OpenAiSttClient {
             }
         }
 
-        let response = self
+        let (body, _) = self
             .client
-            .post(url)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.api_key))
-            .timeout(self.read_timeout)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    SttError::Timeout
-                } else {
-                    SttError::Network(e.to_string())
-                }
-            })?;
-
-        let status = response.status();
-
-        // Обработка статусов дублирует enhance/openai_responses.rs - осознанное решение:
-        // модули используют разные Error-типы и могут разойтись по логике.
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(SttError::AuthFailed);
-        }
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5)
-                .clamp(1, 60);
-            return Err(SttError::RateLimited {
-                retry_after_sec: retry_after,
-            });
-        }
-
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(SttError::ApiError {
-                status: status.as_u16(),
-                message: body,
-            });
-        }
-
-        let body: TranscriptionResponse = response
-            .json()
-            .await
-            .map_err(|e| SttError::InvalidResponse(e.to_string()))?;
+            .transcribe::<TranscriptionResponse>(form, self.read_timeout)
+            .await?;
 
         Ok(body.text)
     }
@@ -217,6 +152,7 @@ impl SttProvider for OpenAiSttClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stt::SttError;
 
     #[test]
     fn client_should_be_created_with_valid_params() {
@@ -232,20 +168,22 @@ mod tests {
     }
 
     #[test]
-    fn client_should_trim_trailing_slash_from_base_url() {
-        // Given / When
-        let client = OpenAiSttClient::new(
-            "https://api.openai.com/",
-            "test-key",
-            "gpt-4o-mini-transcribe",
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            3,
-        )
-        .unwrap();
-
-        // Then
-        assert_eq!(client.base_url, "https://api.openai.com");
+    fn from_config_should_reject_untrusted_endpoint_before_transcription() {
+        for endpoint in [
+            "http://api.openai.com",
+            "https://api.openai.com.example.invalid",
+            "https://api.openai.com:8443",
+            "https://api.openai.com/other",
+        ] {
+            let config = crate::config::schema::AppConfig {
+                api_base_url: endpoint.into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                OpenAiSttClient::from_config(&config, "test-key"),
+                Err(SttError::Api(ApiError::UntrustedEndpoint))
+            ));
+        }
     }
 
     #[test]
@@ -269,7 +207,7 @@ mod tests {
     fn from_config_should_use_config_values() {
         // Given
         let config = crate::config::schema::AppConfig {
-            api_base_url: "https://custom.api.com".to_string(),
+            api_base_url: "https://api.openai.com/".to_string(),
             stt_model: "custom-stt".to_string(),
             connect_timeout_sec: 10,
             read_timeout_stt_sec: 60,
@@ -281,51 +219,46 @@ mod tests {
         let client = OpenAiSttClient::from_config(&config, "api-key-123").unwrap();
 
         // Then
-        assert_eq!(client.base_url, "https://custom.api.com");
+        assert_eq!(client.read_timeout, Duration::from_secs(60));
         assert_eq!(client.model, "custom-stt");
         assert_eq!(client.retry_count, 5);
     }
 
     #[test]
     fn is_retryable_should_return_true_for_network_error() {
-        assert!(OpenAiSttClient::is_retryable(&SttError::Network(
-            "err".into()
-        )));
+        assert!(OpenAiSttClient::is_retryable(ApiError::Network));
     }
 
     #[test]
     fn is_retryable_should_return_true_for_timeout() {
-        assert!(OpenAiSttClient::is_retryable(&SttError::Timeout));
+        assert!(OpenAiSttClient::is_retryable(ApiError::Timeout));
     }
 
     #[test]
     fn is_retryable_should_return_true_for_5xx() {
-        assert!(OpenAiSttClient::is_retryable(&SttError::ApiError {
-            status: 500,
-            message: "internal error".into(),
+        assert!(OpenAiSttClient::is_retryable(ApiError::Http {
+            status: 500
         }));
-        assert!(OpenAiSttClient::is_retryable(&SttError::ApiError {
-            status: 503,
-            message: "unavailable".into(),
+        assert!(OpenAiSttClient::is_retryable(ApiError::Http {
+            status: 503
         }));
     }
 
     #[test]
     fn is_retryable_should_return_false_for_auth_error() {
-        assert!(!OpenAiSttClient::is_retryable(&SttError::AuthFailed));
+        assert!(!OpenAiSttClient::is_retryable(ApiError::AuthFailed));
     }
 
     #[test]
     fn is_retryable_should_return_false_for_400() {
-        assert!(!OpenAiSttClient::is_retryable(&SttError::ApiError {
-            status: 400,
-            message: "bad request".into(),
+        assert!(!OpenAiSttClient::is_retryable(ApiError::Http {
+            status: 400
         }));
     }
 
     #[test]
     fn is_retryable_should_return_false_for_rate_limited() {
-        assert!(!OpenAiSttClient::is_retryable(&SttError::RateLimited {
+        assert!(!OpenAiSttClient::is_retryable(ApiError::RateLimited {
             retry_after_sec: 5,
         }));
     }
@@ -334,11 +267,21 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use wiremock::matchers::{method, path};
+    use crate::stt::SttError;
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
     fn make_test_audio() -> Vec<u8> {
         vec![0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00]
+    }
+
+    fn assert_safe_error(error: &SttError, status: u16, marker: &str) {
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(rendered.contains(&status.to_string()));
+            for value in [marker, "test-api-key", "TEST-AUDIO"] {
+                assert!(!rendered.contains(value));
+            }
+        }
     }
 
     /// Matches if the raw request body contains the given substring.
@@ -371,6 +314,10 @@ mod integration_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/audio/transcriptions"))
+            .and(header("Authorization", "Bearer test-api-key"))
+            .and(BodyContains("gpt-4o-mini-transcribe".into()))
+            .and(BodyContains("audio.ogg".into()))
+            .and(BodyContains("audio/ogg".into()))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "text": "hello world" })),
@@ -378,13 +325,41 @@ mod integration_tests {
             .mount(&server)
             .await;
 
-        let client = create_test_client(&server.uri()).await;
+        let client = create_test_client(&format!("{}/", server.uri())).await;
 
         // When
         let result = client.do_transcribe(&make_test_audio(), None).await;
 
         // Then
         assert_eq!(result.unwrap(), "hello world");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!String::from_utf8_lossy(&requests[0].body).contains("name=\"language\""));
+    }
+
+    #[tokio::test]
+    async fn transcribe_should_never_forward_audio_or_key_on_redirect() {
+        let other = MockServer::start().await;
+        for status in [307, 308] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .append_header("Location", format!("{}/TEST-REDIRECT", other.uri())),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = create_test_client(&server.uri()).await;
+            let error = client.transcribe(b"TEST-AUDIO", None).await.unwrap_err();
+            assert!(
+                matches!(error, SttError::Api(ApiError::Http { status: code }) if code == status)
+            );
+            assert_safe_error(&error, status, "TEST-REDIRECT");
+            assert!(other.received_requests().await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -403,7 +378,10 @@ mod integration_tests {
         let result = client.do_transcribe(&make_test_audio(), None).await;
 
         // Then
-        assert!(matches!(result.unwrap_err(), SttError::AuthFailed));
+        assert!(matches!(
+            result.unwrap_err(),
+            SttError::Api(ApiError::AuthFailed)
+        ));
     }
 
     #[tokio::test]
@@ -470,20 +448,22 @@ mod integration_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/audio/transcriptions"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("TEST-ECHO-500"))
+            .expect(3)
             .mount(&server)
             .await;
 
         let client = create_test_client(&server.uri()).await;
 
         // When
-        let result = client.do_transcribe(&make_test_audio(), None).await;
+        let error = client.do_transcribe(b"TEST-AUDIO", None).await.unwrap_err();
 
         // Then
         assert!(matches!(
-            result.unwrap_err(),
-            SttError::ApiError { status: 500, .. }
+            error,
+            SttError::Api(ApiError::Http { status: 500 })
         ));
+        assert_safe_error(&error, 500, "TEST-ECHO-500");
     }
 
     #[tokio::test]
@@ -492,7 +472,7 @@ mod integration_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/audio/transcriptions"))
-            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("TEST-ECHO-400"))
             .expect(1) // should be called only once
             .mount(&server)
             .await;
@@ -500,13 +480,14 @@ mod integration_tests {
         let client = create_test_client(&server.uri()).await;
 
         // When
-        let result = client.do_transcribe(&make_test_audio(), None).await;
+        let error = client.do_transcribe(b"TEST-AUDIO", None).await.unwrap_err();
 
         // Then
         assert!(matches!(
-            result.unwrap_err(),
-            SttError::ApiError { status: 400, .. }
+            error,
+            SttError::Api(ApiError::Http { status: 400 })
         ));
+        assert_safe_error(&error, 400, "TEST-ECHO-400");
     }
 
     #[tokio::test]
@@ -537,17 +518,22 @@ mod integration_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/audio/transcriptions"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("not json at all"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("TEST-DECODE-200"))
+            .expect(1)
             .mount(&server)
             .await;
 
         let client = create_test_client(&server.uri()).await;
 
         // When
-        let result = client.do_transcribe(&make_test_audio(), None).await;
+        let error = client.do_transcribe(b"TEST-AUDIO", None).await.unwrap_err();
 
         // Then
-        assert!(matches!(result.unwrap_err(), SttError::InvalidResponse(_)));
+        assert!(matches!(
+            error,
+            SttError::Api(ApiError::InvalidResponse { status: 200 })
+        ));
+        assert_safe_error(&error, 200, "TEST-DECODE-200");
     }
 
     #[tokio::test]
@@ -603,6 +589,9 @@ mod integration_tests {
         let result = client.do_transcribe(&make_test_audio(), None).await;
 
         // Then
-        assert!(matches!(result.unwrap_err(), SttError::Timeout));
+        assert!(matches!(
+            result.unwrap_err(),
+            SttError::Api(ApiError::Timeout)
+        ));
     }
 }

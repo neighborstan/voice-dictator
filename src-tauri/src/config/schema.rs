@@ -93,7 +93,7 @@ impl Default for AppConfig {
             max_recording_duration_sec: 60,
             min_recording_duration_ms: 300,
             show_notifications: true,
-            api_base_url: "https://api.openai.com".to_string(),
+            api_base_url: crate::api::BASE_URL.to_string(),
             connect_timeout_sec: 5,
             read_timeout_stt_sec: 30,
             read_timeout_enhance_sec: 30,

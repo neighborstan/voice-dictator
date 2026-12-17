@@ -1,3 +1,4 @@
+mod api;
 mod audio;
 mod config;
 mod enhance;
@@ -14,7 +15,6 @@ mod tray;
 mod vad;
 
 use std::sync::Mutex;
-use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -79,7 +79,7 @@ fn save_api_key(key: String) -> Result<(), String> {
 /// Проверяет валидность API-ключа запросом к OpenAI API.
 ///
 /// Отправляет GET /v1/models с переданным ключом.
-/// 200 -> true (валиден), 401 -> false (невалиден), иное -> error.
+/// 2xx -> true (валиден), 401 -> false (невалиден), иное -> error.
 #[tauri::command]
 async fn validate_api_key(
     key: String,
@@ -91,32 +91,20 @@ async fn validate_api_key(
         .api_base_url
         .clone();
 
-    let base_url = base_url.trim_end_matches('/');
-    // SSRF protection: only allow https:// and http://localhost / http://127.0.0.1
-    if !base_url.starts_with("https://")
-        && !base_url.starts_with("http://localhost")
-        && !base_url.starts_with("http://127.0.0.1")
-    {
-        return Err(
-            "Invalid API base URL: only https:// is allowed (http://localhost for development)"
-                .to_string(),
-        );
-    }
+    check_key(&base_url, &key).await
+}
 
-    let url = format!("{}/v1/models", base_url);
-    let client = reqwest::Client::new();
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", key))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {}", e))?;
-
-    match response.status().as_u16() {
-        200..=299 => Ok(true),
-        401 => Ok(false),
-        code => Err(format!("Unexpected API response: {}", code)),
+async fn check_key(base_url: &str, key: &str) -> Result<bool, String> {
+    match api::ApiClient::validate_key(base_url, key).await {
+        Ok(false) => {
+            tracing::warn!("API key check failed: authentication rejected (HTTP 401)");
+            Ok(false)
+        }
+        Ok(true) => Ok(true),
+        Err(error) => {
+            tracing::warn!(%error, "API key check failed");
+            Err(format!("API key check failed: {error}"))
+        }
     }
 }
 
@@ -246,9 +234,12 @@ pub fn run() {
 
     tracing::info!("VoiceDictator starting");
 
-    let app_config = config::storage::load_config().unwrap_or_else(|e| {
+    let config::storage::LoadedConfig {
+        config: app_config,
+        api_base_restored,
+    } = config::storage::load_config().unwrap_or_else(|e| {
         tracing::error!(error = %e, "failed to load config, using defaults");
-        AppConfig::default()
+        Default::default()
     });
 
     let recording_mode = app_config.recording_mode.clone();
@@ -279,6 +270,9 @@ pub fn run() {
         ])
         .setup(move |app| {
             tray::create_tray(app)?;
+            if api_base_restored {
+                notifications::notify_address_restored(app.handle());
+            }
 
             if let Err(e) = hotkey::register_hotkey(app.handle(), &hotkey_str) {
                 tracing::error!(error = %e, "failed to register hotkey, tray menu is available as fallback");

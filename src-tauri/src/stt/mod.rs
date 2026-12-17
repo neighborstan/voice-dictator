@@ -7,27 +7,16 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 pub use self::openai::OpenAiSttClient;
+use crate::api::ApiError;
 
 /// Ошибки STT-модуля.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum SttError {
-    #[error("network error: {0}")]
-    Network(String),
+    #[error(transparent)]
+    Api(#[from] ApiError),
 
-    #[error("authentication failed: check API key")]
-    AuthFailed,
-
-    #[error("rate limited, retry after {retry_after_sec}s")]
-    RateLimited { retry_after_sec: u64 },
-
-    #[error("request timeout")]
-    Timeout,
-
-    #[error("API error ({status}): {message}")]
-    ApiError { status: u16, message: String },
-
-    #[error("invalid response: {0}")]
-    InvalidResponse(String),
+    #[error("transcription worker failed")]
+    WorkerFailed,
 
     #[error("encoding failed: {0}")]
     EncodingFailed(String),
@@ -47,7 +36,8 @@ pub trait SttProvider: Send + Sync {
 }
 
 /// Один фрагмент аудио для отправки в STT.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub struct AudioChunk {
     pub samples: Vec<f32>,
 }
@@ -139,10 +129,7 @@ pub async fn transcribe_audio<P: SttProvider + 'static>(
         let lang = language_owned.clone();
 
         join_set.spawn(async move {
-            let _permit = sem
-                .acquire()
-                .await
-                .map_err(|_| SttError::Network("semaphore closed".to_string()))?;
+            let _permit = sem.acquire().await.map_err(|_| SttError::WorkerFailed)?;
             tracing::debug!("chunk {idx} started upload");
             let start = std::time::Instant::now();
             let text = provider.transcribe(&encoded, lang.as_deref()).await?;
@@ -163,12 +150,9 @@ pub async fn transcribe_audio<P: SttProvider + 'static>(
                 join_set.abort_all();
                 return Err(stt_err);
             }
-            Err(join_err) => {
+            Err(_) => {
                 join_set.abort_all();
-                if join_err.is_cancelled() {
-                    return Err(SttError::Network("task cancelled".to_string()));
-                }
-                return Err(SttError::Network(format!("task panicked: {join_err}")));
+                return Err(SttError::WorkerFailed);
             }
         }
     }
@@ -633,7 +617,7 @@ mod tests {
     async fn transcribe_audio_should_propagate_provider_error() {
         // Given
         let provider = Arc::new(StubSttProvider::with_responses(vec![Err(
-            SttError::AuthFailed,
+            ApiError::AuthFailed.into(),
         )]));
         let samples = vec![0.1f32; 16_000 * 5];
 
@@ -649,7 +633,10 @@ mod tests {
         .await;
 
         // Then
-        assert!(matches!(result.unwrap_err(), SttError::AuthFailed));
+        assert!(matches!(
+            result.unwrap_err(),
+            SttError::Api(ApiError::AuthFailed)
+        ));
     }
 
     #[tokio::test]
@@ -683,29 +670,11 @@ mod tests {
 
     #[test]
     fn stt_error_should_display_correctly() {
+        let error = ApiError::Http { status: 500 };
+        assert_eq!(SttError::from(error).to_string(), error.to_string());
         assert_eq!(
-            SttError::AuthFailed.to_string(),
-            "authentication failed: check API key"
-        );
-        assert_eq!(SttError::Timeout.to_string(), "request timeout");
-        assert_eq!(
-            SttError::Network("conn refused".into()).to_string(),
-            "network error: conn refused"
-        );
-        assert_eq!(
-            SttError::RateLimited {
-                retry_after_sec: 10
-            }
-            .to_string(),
-            "rate limited, retry after 10s"
-        );
-        assert_eq!(
-            SttError::ApiError {
-                status: 500,
-                message: "internal".into()
-            }
-            .to_string(),
-            "API error (500): internal"
+            SttError::WorkerFailed.to_string(),
+            "transcription worker failed"
         );
     }
 
@@ -841,10 +810,7 @@ mod tests {
         // Given: один из чанков вернёт ошибку
         let provider = Arc::new(StubSttProvider::with_responses(vec![
             Ok("ok-1".to_string()),
-            Err(SttError::ApiError {
-                status: 500,
-                message: "server error".to_string(),
-            }),
+            Err(ApiError::Http { status: 500 }.into()),
             Ok("ok-3".to_string()),
             Ok("ok-4".to_string()),
         ]));
@@ -862,10 +828,9 @@ mod tests {
         .await;
 
         // Then: ошибка проброшена, не partial success
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            SttError::ApiError { status: 500, .. } => {} // ok
-            other => panic!("expected ApiError(500), got: {other}"),
-        }
+        assert!(matches!(
+            result,
+            Err(SttError::Api(ApiError::Http { status: 500 }))
+        ));
     }
 }

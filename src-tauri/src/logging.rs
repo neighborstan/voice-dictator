@@ -1,7 +1,23 @@
 use tracing_appender::rolling;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::EnvFilter;
+
+/// Сторонние HTTP/IPC-библиотеки могут выводить заголовки и сырые данные
+/// до обработки нашим кодом. Этот фильтр действует и при RUST_LOG=trace.
+fn application_log(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    target == env!("CARGO_CRATE_NAME")
+        || target.starts_with(concat!(env!("CARGO_CRATE_NAME"), "::"))
+}
+
+fn registry(filter: EnvFilter) -> impl tracing::Subscriber + for<'a> LookupSpan<'a> + Send + Sync {
+    tracing_subscriber::registry()
+        .with(filter_fn(application_log))
+        .with(filter)
+}
 
 /// Инициализирует систему логирования.
 ///
@@ -31,9 +47,7 @@ pub fn init_logging() {
         .with_target(true)
         .with_thread_ids(false);
 
-    let registry = tracing_subscriber::registry()
-        .with(env_filter)
-        .with(file_layer);
+    let registry = registry(env_filter).with(file_layer);
 
     #[cfg(debug_assertions)]
     {
@@ -46,3 +60,6 @@ pub fn init_logging() {
         registry.init();
     }
 }
+
+#[cfg(test)]
+mod tests;
