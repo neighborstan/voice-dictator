@@ -4,6 +4,7 @@ mod config;
 mod enhance;
 mod error;
 mod hotkey;
+mod indicator;
 mod logging;
 mod notifications;
 mod paste;
@@ -79,6 +80,12 @@ async fn apply_settings(app: AppHandle, desired: AppConfig) -> Result<AppConfig,
             config::storage::save_config(config).map_err(|error| error.to_string())
         });
         let _ = send.send(result.map(|warning| {
+            if handle.state::<PipelineState>().last_issue()
+                == Some(notifications::DictationIssue::hotkey_unavailable())
+            {
+                pipeline::publish_issue(&handle, None);
+                tray::update_tray(&handle, shared.current_state());
+            }
             if let Some(message) = warning {
                 notifications::notify_settings_warning(&handle, message);
             }
@@ -109,7 +116,9 @@ fn start_key_check<R: Runtime>(app: &AppHandle<R>, key: String) {
                 }
                 if status == KeyStatus::Rejected {
                     let issue = notifications::DictationIssue::rejected_key();
-                    notifications::notify_error(&app, &issue.message());
+                    if app.state::<SharedAppState>().current_state() == AppState::Idle {
+                        notifications::notify_issue(&app, &issue);
+                    }
                     if app.state::<PipelineState>().last_issue().is_none() {
                         pipeline::publish_issue(&app, Some(issue));
                     }
@@ -194,13 +203,26 @@ async fn check_key(base_url: &str, key: &str) -> Result<bool, String> {
 
 /// Возвращает текст из последнего результата pipeline (для Result window).
 #[tauri::command]
-fn get_result_text(result: tauri::State<'_, ResultText>) -> Option<String> {
-    result.text.lock().expect("result mutex poisoned").clone()
+fn get_result_text(
+    window: tauri::WebviewWindow,
+    result: tauri::State<'_, ResultText>,
+) -> Option<pipeline::ResultPayload> {
+    if window.label() != "result" {
+        return None;
+    }
+    result.latest.lock().expect("result mutex poisoned").clone()
 }
 
 /// Копирует текст в системный буфер обмена через нативный API (arboard).
 #[tauri::command]
-fn copy_to_clipboard(result: tauri::State<'_, ResultText>, text: String) -> Result<(), String> {
+fn copy_to_clipboard(
+    window: tauri::WebviewWindow,
+    result: tauri::State<'_, ResultText>,
+    text: String,
+) -> Result<(), String> {
+    if window.label() != "result" {
+        return Err("Copy is only available in Result.".into());
+    }
     result.copy(text)
 }
 
@@ -253,7 +275,7 @@ pub(crate) fn dispatch_and_update<R: Runtime>(app: &AppHandle<R>, event: AppEven
         if shared.current_state() == AppState::Idle {
             let status = app.state::<KeyCheck>().status();
             if status == KeyStatus::Rejected {
-                notifications::notify_error(app, "API key rejected. Replace it in Settings.");
+                notifications::notify_issue(app, &notifications::DictationIssue::rejected_key());
                 open_settings_window(app);
                 return;
             }
@@ -280,9 +302,10 @@ pub(crate) fn dispatch_and_update<R: Runtime>(app: &AppHandle<R>, event: AppEven
         return;
     }
 
-    tray::update_tray(app, new);
     handle_transition_side_effects(app, old, new);
     if shared.current_state() == new {
+        // Фиксируем поле до работы с меню трея и индикатором.
+        tray::update_tray(app, new);
         notifications::notify_state_change(app, old, new);
     }
 }
@@ -334,7 +357,9 @@ pub fn run() {
         .manage(KeyCheck::default())
         .manage(PipelineState::new())
         .manage(ResultText::default())
+        .manage(indicator::Indicator::default())
         .invoke_handler(tauri::generate_handler![
+            indicator::get_indicator,
             get_config,
             get_feedback,
             save_config,
@@ -347,6 +372,7 @@ pub fn run() {
         ])
         .setup(move |app| {
             tray::create_tray(app)?;
+            indicator::setup(app.handle());
             if api_base_restored {
                 notifications::notify_address_restored(app.handle());
             }
@@ -357,10 +383,12 @@ pub fn run() {
 
             if let Err(error) = app.state::<Settings>().register_initial(app.handle()) {
                 tracing::warn!(%error, "hotkey unavailable, use tray menu");
-                notifications::notify_error(
-                    app.handle(),
-                    &format!("{error} Open Settings from the tray to try again."),
-                );
+                let issue = notifications::DictationIssue::hotkey_unavailable();
+                notifications::notify_issue(app.handle(), &issue);
+                pipeline::publish_issue(app.handle(), Some(issue));
+                tray::update_tray(app.handle(), AppState::Idle);
+            } else if app.state::<Settings>().current().show_notifications {
+                indicator::show(app.handle(), indicator::Stage::Startup);
             }
 
             check_saved_key(app.handle());
@@ -370,6 +398,35 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                if stay_in_tray(code, app.webview_windows().is_empty()) {
+                    api.prevent_exit();
+                    tracing::info!("last window closed, keeping tray active");
+                }
+            }
+        });
+}
+
+// Tauri запрашивает выход без кода при уничтожении последнего окна.
+// Явный Quit (включая отложенный до восстановления буфера) передаёт код.
+fn stay_in_tray(exit_code: Option<i32>, no_windows: bool) -> bool {
+    exit_code.is_none() && no_windows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_last_window_keeps_hotkey_alive_but_quit_can_exit() {
+        assert!(stay_in_tray(None, true));
+        assert!(!stay_in_tray(None, false));
+        for no_windows in [true, false] {
+            assert!(!stay_in_tray(Some(0), no_windows));
+            assert!(!stay_in_tray(Some(1), no_windows));
+        }
+    }
 }

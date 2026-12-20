@@ -9,7 +9,12 @@ mod input;
 
 use std::sync::Mutex;
 #[cfg(any(windows, test))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(any(windows, test))]
+const FOCUS_GRACE_MS: u64 = 1000;
+#[cfg(any(windows, test))]
+const FOCUS_POLL_MS: u64 = 50;
 
 // Короткие паузы для распространения обновления и чтения буфера редактором.
 #[cfg(any(windows, test))]
@@ -31,13 +36,64 @@ pub enum PasteError {
 #[cfg(any(windows, test))]
 pub type Result<T> = std::result::Result<T, PasteError>;
 
+/// До изменения буфера можно безопасно отказаться от автоматической вставки.
+/// Внешняя ошибка означает, что восстановление уже потребовалось и не удалось.
+#[cfg(any(windows, test))]
+pub(super) type WriteOutcome<T> = Result<std::result::Result<T, FallbackReason>>;
+
+#[cfg(any(windows, test))]
+type FocusCheck = std::result::Result<(), FallbackReason>;
+
+/// В журнал и окно передаём только категорию. Данные поля и буфера остаются у ОС.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum FallbackReason {
+    #[cfg(not(windows))]
+    ManualCopy,
+    NoTarget,
+    FocusTimeout,
+    UnsupportedField,
+    Password,
+    FocusChanged,
+    FocusUnavailable,
+    ClipboardBusy,
+    ClipboardFormat,
+    ClipboardChanged,
+    ClipboardUnavailable,
+    RestoreFailed,
+    InputFailed,
+}
+
+impl FallbackReason {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            #[cfg(not(windows))]
+            Self::ManualCopy => "Copy the text and paste it into your editor.",
+            Self::NoTarget => "No text field could be identified when recording started.",
+            Self::FocusTimeout => "Windows took too long to confirm the text field.",
+            Self::UnsupportedField => "Windows could not identify an editable text field.",
+            Self::Password => "Automatic paste is disabled for password fields.",
+            Self::FocusChanged => "The original text field no longer has focus.",
+            Self::FocusUnavailable => "The original text field could not be verified.",
+            Self::ClipboardBusy => "Another app is using the clipboard.",
+            Self::ClipboardFormat => "The current clipboard format cannot be safely restored.",
+            Self::ClipboardChanged => {
+                "The clipboard changed or could not be verified before paste."
+            }
+            Self::ClipboardUnavailable => "The clipboard could not be prepared for paste.",
+            Self::RestoreFailed => "The previous clipboard contents could not be restored.",
+            Self::InputFailed => "Windows could not send the paste command.",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) enum PasteStatus {
     /// Команда отправлена. Подтверждения от редактора нет.
     Pasted,
     ClipboardOnly,
-    ResultWindow,
+    ResultWindow(FallbackReason),
     Cancelled,
     RestoreFailed {
         needs_result: bool,
@@ -88,14 +144,18 @@ impl DeliveryGate {
 /// адаптера на платформе показываем текст только в собственном окне.
 pub(crate) struct Target {
     #[cfg(windows)]
-    field: Option<focus::Target>,
+    field: std::result::Result<focus::Target, FallbackReason>,
 }
 
 impl Target {
     pub(crate) fn capture() -> Self {
+        #[cfg(windows)]
+        let field = focus::Target::capture().inspect_err(|reason| {
+            tracing::info!(?reason, "could not capture initial text field");
+        });
         Self {
             #[cfg(windows)]
-            field: focus::Target::capture(),
+            field,
         }
     }
 }
@@ -107,27 +167,35 @@ pub(crate) fn paste_text(
     on_input: impl FnOnce(),
 ) -> PasteStatus {
     #[cfg(windows)]
-    if let Some(field) = &target.field {
-        return deliver(text, field, gate, on_input);
+    match &target.field {
+        Ok(field) => deliver(text, field, gate, on_input),
+        Err(reason) => fallback(gate, *reason),
     }
     #[cfg(not(windows))]
-    let _ = (text, target, on_input);
-    fallback(gate)
+    {
+        let _ = (text, target, on_input);
+        fallback(gate, FallbackReason::ManualCopy)
+    }
 }
 
-fn fallback(gate: &DeliveryGate) -> PasteStatus {
+fn fallback(gate: &DeliveryGate, reason: FallbackReason) -> PasteStatus {
     if gate.cancelled() {
         PasteStatus::Cancelled
     } else {
-        PasteStatus::ResultWindow
+        PasteStatus::ResultWindow(reason)
     }
 }
 
 #[cfg(any(windows, test))]
 trait Desktop {
     type Lease;
-    fn focused(&self) -> bool;
-    fn write(&self, text: &str, can_write: impl FnOnce() -> bool) -> Result<Option<Self::Lease>>;
+    fn focused(&self) -> FocusCheck;
+    fn write(
+        &self,
+        text: &str,
+        can_write: impl FnOnce() -> FocusCheck,
+    ) -> WriteOutcome<Self::Lease>;
+    fn had_contents(&self, lease: &Self::Lease) -> bool;
     fn owns(&self, lease: &Self::Lease) -> bool;
     fn restore(&self, lease: &mut Self::Lease) -> Result<bool>;
     fn send(&self, begin: impl FnOnce() -> bool, still_safe: impl FnOnce() -> bool)
@@ -139,12 +207,20 @@ trait Desktop {
 impl Desktop for focus::Target {
     type Lease = clipboard::ClipboardLease;
 
-    fn focused(&self) -> bool {
+    fn focused(&self) -> FocusCheck {
         self.is_current()
     }
 
-    fn write(&self, text: &str, can_write: impl FnOnce() -> bool) -> Result<Option<Self::Lease>> {
+    fn write(
+        &self,
+        text: &str,
+        can_write: impl FnOnce() -> FocusCheck,
+    ) -> WriteOutcome<Self::Lease> {
         Self::Lease::try_write(text, can_write)
+    }
+
+    fn had_contents(&self, lease: &Self::Lease) -> bool {
+        lease.had_contents()
     }
 
     fn owns(&self, lease: &Self::Lease) -> bool {
@@ -175,17 +251,51 @@ fn deliver(
     gate: &DeliveryGate,
     on_input: impl FnOnce(),
 ) -> PasteStatus {
-    if !gate.can_cancel() || !desktop.focused() {
-        return fallback(gate);
+    // Возврат в то же поле возможен только до захвата буфера. Получатель
+    // зафиксирован при старте и никогда не заменяется текущим полем.
+    let deadline = Instant::now() + Duration::from_millis(FOCUS_GRACE_MS);
+    let retries = FOCUS_GRACE_MS / FOCUS_POLL_MS;
+    for attempt in 0..=retries {
+        if gate.cancelled() {
+            return PasteStatus::Cancelled;
+        }
+        match desktop.focused() {
+            Ok(()) => break,
+            Err(reason)
+                if reason == FallbackReason::Password
+                    || attempt == retries
+                    || Instant::now() >= deadline =>
+            {
+                return fallback(gate, reason);
+            }
+            Err(_) => desktop.wait(Duration::from_millis(FOCUS_POLL_MS)),
+        }
     }
-    let mut lease = match desktop.write(text, || desktop.focused() && gate.can_cancel()) {
-        Ok(Some(lease)) => lease,
-        Ok(None) => return fallback(gate),
+    let can_write = || {
+        desktop.focused()?;
+        gate.can_cancel()
+            .then_some(())
+            .ok_or(FallbackReason::FocusChanged)
+    };
+    let mut lease = match desktop.write(text, can_write) {
+        Ok(Ok(lease)) => lease,
+        Ok(Err(reason)) => return fallback(gate, reason),
         Err(_) => return PasteStatus::RestoreFailed { needs_result: true },
     };
 
     desktop.wait(Duration::from_millis(PRE_PASTE_DELAY_MS));
-    let safe = || desktop.focused() && desktop.owns(&lease);
+    let refusal = std::cell::Cell::new(FallbackReason::InputFailed);
+    let safe = || {
+        if let Err(reason) = desktop.focused() {
+            refusal.set(reason);
+            return false;
+        }
+        if !desktop.owns(&lease) {
+            refusal.set(FallbackReason::ClipboardChanged);
+            return false;
+        }
+        true
+    };
     let status = if gate.cancelled() {
         PasteStatus::Cancelled
     } else {
@@ -204,11 +314,12 @@ fn deliver(
                 desktop.wait(Duration::from_millis(RESTORE_DELAY_MS));
                 PasteStatus::Pasted
             }
-            Ok(false) => fallback(gate),
-            // При отказе имитации текст доступен для ручной вставки, только
-            // если пользователь не успел скопировать что-то другое.
-            Err(_) if desktop.owns(&lease) && gate.commit() => return PasteStatus::ClipboardOnly,
-            Err(_) => fallback(gate),
+            Ok(false) => fallback(gate, refusal.get()),
+            // Ручной Ctrl+V не должен стоить пользователю предыдущей копии.
+            Err(_) if !desktop.had_contents(&lease) && desktop.owns(&lease) && gate.commit() => {
+                return PasteStatus::ClipboardOnly;
+            }
+            Err(_) => fallback(gate, FallbackReason::InputFailed),
         }
     };
 
@@ -216,7 +327,7 @@ fn deliver(
     // открытие буфера. Новое копирование, включая ту же строку, приоритетно.
     if desktop.restore(&mut lease).is_err() {
         return PasteStatus::RestoreFailed {
-            needs_result: status == PasteStatus::ResultWindow,
+            needs_result: matches!(status, PasteStatus::ResultWindow(_)),
         };
     }
     status
@@ -267,7 +378,10 @@ mod tests {
         // Given / When / Then
         assert_eq!(PasteStatus::Pasted, PasteStatus::Pasted);
         assert_eq!(PasteStatus::ClipboardOnly, PasteStatus::ClipboardOnly);
-        assert_eq!(PasteStatus::ResultWindow, PasteStatus::ResultWindow);
+        assert_ne!(
+            PasteStatus::ResultWindow(FallbackReason::NoTarget),
+            PasteStatus::ResultWindow(FallbackReason::Password)
+        );
         assert_ne!(PasteStatus::Pasted, PasteStatus::ClipboardOnly);
     }
 

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "indicator",
+  "description": "Listen for status changes in the non-interactive dictation indicator.",
+  "windows": ["indicator"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

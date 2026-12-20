@@ -1,6 +1,9 @@
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::config::schema::RecordingMode;
+
+const LATE_STOP_WINDOW: Duration = Duration::from_secs(2);
 
 /// Состояния конечного автомата приложения.
 ///
@@ -130,6 +133,7 @@ struct Controls {
     mode: RecordingMode,
     pending_mode: Option<RecordingMode>,
     hotkey: HotkeyState,
+    late_stop_until: Option<Instant>,
 }
 
 /// Состояние диктовки и клавиш меняется под общей блокировкой.
@@ -146,6 +150,7 @@ impl SharedAppState {
                 mode,
                 pending_mode: None,
                 hotkey: HotkeyState::Released,
+                late_stop_until: None,
             }),
         }
     }
@@ -167,6 +172,10 @@ impl SharedAppState {
 
     /// Применяет событие и возвращает (old, new) атомарно.
     pub fn dispatch_with_old(&self, event: &AppEvent) -> (AppState, AppState) {
+        self.dispatch_at(event, Instant::now())
+    }
+
+    fn dispatch_at(&self, event: &AppEvent, now: Instant) -> (AppState, AppState) {
         let mut controls = self.lock();
         let old = controls.state;
         let new = transition(old, event, &controls.mode);
@@ -176,9 +185,17 @@ impl SharedAppState {
 
         controls.state = new;
         if new == AppState::Idle {
+            controls.late_stop_until = None;
             if let Some(mode) = controls.pending_mode.take() {
                 controls.mode = mode;
             }
+        } else if controls.mode == RecordingMode::Toggle
+            && matches!(
+                event,
+                AppEvent::SilenceTimeout | AppEvent::MaxDurationTimeout
+            )
+        {
+            controls.late_stop_until = Some(now + LATE_STOP_WINDOW);
         }
         if old == AppState::Recording && controls.hotkey == HotkeyState::StopOnRelease {
             // Таймер или трей уже завершил запись. Ждём отпускания даже в следующей сессии.
@@ -227,6 +244,10 @@ impl SharedAppState {
 
     /// Преобразует физическое нажатие или отпускание в одну команду без автоповтора.
     pub(crate) fn hotkey_event(&self, pressed: bool) -> Option<AppEvent> {
+        self.hotkey_event_at(pressed, Instant::now())
+    }
+
+    fn hotkey_event_at(&self, pressed: bool, now: Instant) -> Option<AppEvent> {
         let mut controls = self.lock();
         if !pressed {
             let stop = controls.hotkey == HotkeyState::StopOnRelease;
@@ -247,6 +268,15 @@ impl SharedAppState {
                 None
             }
             (AppState::Transcribing | AppState::Enhancing | AppState::Pasting, _) => {
+                // После автостопа первое отдельное нажатие может быть запоздалой остановкой.
+                if controls
+                    .late_stop_until
+                    .take()
+                    .is_some_and(|until| now <= until)
+                {
+                    tracing::info!("ignored late stop hotkey after automatic recording stop");
+                    return None;
+                }
                 Some(AppEvent::Cancel)
             }
             (AppState::Error, _) => None,
@@ -728,6 +758,78 @@ mod tests {
     }
 
     #[test]
+    fn toggle_auto_stop_should_ignore_only_the_first_fresh_press() {
+        for reason in [AppEvent::MaxDurationTimeout, AppEvent::SilenceTimeout] {
+            let shared = SharedAppState::default();
+            assert_eq!(press_hotkey(&shared), AppState::Recording);
+            let stop = Instant::now();
+            let at = |ms| stop + Duration::from_millis(ms);
+            shared.dispatch_at(&reason, stop);
+
+            // Повтор ещё удерживаемого сочетания не расходует защиту.
+            assert_eq!(shared.hotkey_event_at(true, at(10)), None);
+            assert_eq!(shared.hotkey_event_at(false, at(20)), None);
+            assert_eq!(shared.hotkey_event_at(true, at(966)), None);
+            assert_eq!(shared.current_state(), AppState::Transcribing);
+            assert_eq!(shared.hotkey_event_at(true, at(980)), None);
+            assert_eq!(shared.hotkey_event_at(false, at(990)), None);
+
+            shared.dispatch_at(&AppEvent::TranscriptionDone, at(1000));
+            let command = shared.hotkey_event_at(true, at(1100)).unwrap();
+            assert_eq!(command, AppEvent::Cancel);
+            assert_eq!(shared.dispatch(&command), AppState::Idle);
+        }
+    }
+
+    #[test]
+    fn late_stop_window_should_cover_processing_stages_without_restarting() {
+        for (elapsed_ms, expected) in [
+            (0, None),
+            (1999, None),
+            (2000, None),
+            (2001, Some(AppEvent::Cancel)),
+        ] {
+            for stage in [
+                AppState::Transcribing,
+                AppState::Enhancing,
+                AppState::Pasting,
+            ] {
+                let shared = SharedAppState::default();
+                shared.dispatch(&AppEvent::StartRecording);
+                let stop = Instant::now();
+                let press = stop + Duration::from_millis(elapsed_ms);
+                shared.dispatch_at(&AppEvent::MaxDurationTimeout, stop);
+                if stage != AppState::Transcribing {
+                    shared.dispatch_at(&AppEvent::TranscriptionDone, press);
+                }
+                if stage == AppState::Pasting {
+                    shared.dispatch_at(&AppEvent::EnhancementDone, press);
+                }
+                assert_eq!(shared.current_state(), stage);
+                assert_eq!(shared.hotkey_event_at(true, press), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn tray_cancel_and_next_manual_recording_should_bypass_late_stop_window() {
+        let shared = SharedAppState::default();
+        shared.dispatch(&AppEvent::StartRecording);
+        let stop = Instant::now();
+        shared.dispatch_at(&AppEvent::SilenceTimeout, stop);
+        assert_eq!(shared.dispatch(&AppEvent::Cancel), AppState::Idle);
+
+        assert_eq!(press_hotkey(&shared), AppState::Recording);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(press_hotkey(&shared), AppState::Transcribing);
+        assert_eq!(shared.hotkey_event(false), None);
+        assert_eq!(
+            shared.hotkey_event_at(true, stop + Duration::from_millis(100)),
+            Some(AppEvent::Cancel)
+        );
+    }
+
+    #[test]
     fn held_hotkey_should_ignore_repeats_across_timeout_and_idle() {
         for mode in [RecordingMode::PushToTalk, RecordingMode::Toggle] {
             let shared = SharedAppState::new(mode);
@@ -747,9 +849,14 @@ mod tests {
     fn push_to_talk_should_allow_a_new_press_to_cancel_after_timeout() {
         let shared = SharedAppState::new(RecordingMode::PushToTalk);
         press_hotkey(&shared);
-        shared.dispatch(&AppEvent::MaxDurationTimeout);
+        let stop = Instant::now();
+        shared.dispatch_at(&AppEvent::MaxDurationTimeout, stop);
         assert_eq!(shared.hotkey_event(false), None);
-        assert_eq!(press_hotkey(&shared), AppState::Idle);
+        let command = shared
+            .hotkey_event_at(true, stop + Duration::from_millis(966))
+            .unwrap();
+        assert_eq!(command, AppEvent::Cancel);
+        assert_eq!(shared.dispatch(&command), AppState::Idle);
         assert_eq!(shared.hotkey_event(true), None);
         assert_eq!(shared.hotkey_event(false), None);
         assert_eq!(press_hotkey(&shared), AppState::Recording);

@@ -7,7 +7,8 @@
 
   const AUTO_CLOSE_SECONDS = 10;
 
-  let text = $state("");
+  type DictationResult = { text: string; reason: string };
+  let result = $state<DictationResult | null>(null);
   let loadStatus = $state<"loading" | "ready" | "failed">("loading");
   let copyStatus = $state<"idle" | "copying" | "copied" | "failed">("idle");
   let closeStatus = $state<"idle" | "closing" | "failed">("idle");
@@ -24,18 +25,19 @@
     const request = ++revision;
     stopTimer();
     clearTimeout(copyTimer);
-    copyStatus = "idle";
+    // Пока старый запрос записи в буфер не завершился, не отправляем следующий.
+    if (copyStatus !== "copying") copyStatus = "idle";
     loadStatus = "loading";
 
-    const result = await invoke<string | null>("get_result_text").catch(() => null);
+    const latest = await invoke<DictationResult | null>("get_result_text").catch(() => null);
     // Новая диктовка могла прийти до ответа на предыдущий запрос.
     if (disposed || request !== revision) return;
-    if (!result) {
+    if (!latest?.text) {
       loadStatus = "failed";
       return;
     }
 
-    text = result;
+    result = latest;
     loadStatus = "ready";
     resetCountdown();
   }
@@ -44,6 +46,7 @@
     stopTimer();
     countdown = AUTO_CLOSE_SECONDS;
     if (!autoClose || loadStatus !== "ready" || closeStatus === "closing") return;
+    if (copyStatus === "copying") return;
     timer = setInterval(() => {
       countdown -= 1;
       if (countdown <= 0) void closeWindow();
@@ -58,20 +61,29 @@
   }
 
   async function copyText() {
-    if (!text || loadStatus === "loading" || copyStatus === "copying") return;
+    if (!result || loadStatus !== "ready" || closeStatus === "closing") return;
+    if (copyStatus === "copying") return;
     const request = revision;
+    stopTimer();
     clearTimeout(copyTimer);
     copyStatus = "copying";
-    try {
-      await invoke("copy_to_clipboard", { text });
-      if (disposed || request !== revision) return;
+    const copied = await invoke<void>("copy_to_clipboard", { text: result.text }).then(
+      () => true,
+      () => false,
+    );
+    if (disposed) return;
+    if (request !== revision) {
+      copyStatus = "idle";
+    } else if (copied) {
       copyStatus = "copied";
       copyTimer = setTimeout(() => {
         copyStatus = "idle";
       }, 2000);
-    } catch {
-      if (!disposed && request === revision) copyStatus = "failed";
+    } else {
+      copyStatus = "failed";
+      autoClose = false;
     }
+    resetCountdown();
   }
 
   async function closeWindow() {
@@ -115,14 +127,21 @@
 
 <div class="result">
   <h2>Dictation Result</h2>
-  <textarea readonly class="text-area" aria-label="Dictation result" value={text}></textarea>
+  <p id="result-reason" role="status">{result?.reason ?? ""}</p>
+  <textarea
+    readonly
+    class="text-area"
+    aria-label="Dictation result"
+    aria-describedby="result-reason"
+    value={result?.text ?? ""}
+  ></textarea>
   <div class="controls">
     <button
       class="btn btn-primary"
       onclick={copyText}
-      disabled={!text || loadStatus === "loading" || copyStatus === "copying"}
+      disabled={loadStatus !== "ready" || copyStatus === "copying" || closeStatus === "closing"}
     >
-      {copyStatus === "copied" ? "Copied!" : "Copy"}
+      {copyStatus === "copied" ? "Copied!" : copyStatus === "copying" ? "Copying…" : "Copy"}
     </button>
     <button
       class="btn btn-secondary"
@@ -140,7 +159,7 @@
   {/if}
   {#if loadStatus === "failed"}
     <div class="error" role="alert">
-      Could not load the latest result. {text ? "The previous text is still shown." : ""}
+      Could not load the latest result. {result ? "The previous text is still shown." : ""}
       <button class="btn btn-small" onclick={loadText}>Retry</button>
     </div>
   {/if}
@@ -173,7 +192,15 @@
   h2 {
     font-size: 16px;
     font-weight: 600;
-    margin: 0 0 12px;
+    margin: 0 0 8px;
+  }
+
+  #result-reason {
+    margin: 0 0 10px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--muted);
+    overflow-wrap: anywhere;
   }
 
   .text-area {

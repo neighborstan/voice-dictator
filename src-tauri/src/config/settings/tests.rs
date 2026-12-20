@@ -88,6 +88,20 @@ impl Fixture {
 }
 
 #[test]
+#[cfg(windows)]
+fn paste_shortcut_must_remain_available_to_the_target_editor() {
+    let original = AppConfig::default();
+    let f = Fixture::new(original.clone());
+    for hotkey in ["Ctrl+V", "Control+KeyV"] {
+        let mut desired = custom();
+        desired.hotkey = hotkey.into();
+        assert!(f.save(desired).unwrap_err().contains("Ctrl+V"));
+        f.assert_applied(&original);
+    }
+    assert!(parse_hotkey("Ctrl+Shift+V").is_ok());
+}
+
+#[test]
 fn save_and_reset_should_switch_only_after_the_file_is_ready() {
     let dir = tempfile::tempdir().unwrap();
     let original = AppConfig::default();

@@ -15,7 +15,7 @@ use crate::config::key_check::{KeyCheck, KeyStatus};
 use crate::config::schema::AppConfig;
 use crate::enhance::{EnhanceProvider, OpenAiEnhancer};
 use crate::notifications::{self, DeliveryOutcome, DictationIssue};
-use crate::paste::{self, PasteStatus};
+use crate::paste::{self, FallbackReason, PasteStatus};
 use crate::state::{AppEvent, AppState, SharedAppState};
 use crate::stt::{self, OpenAiSttClient};
 use crate::tray;
@@ -28,6 +28,7 @@ pub struct PipelineState {
     // Предупреждение не удерживает автомат в Error и не блокирует хоткей.
     last_issue: Mutex<Option<DictationIssue>>,
     pub(crate) show_notifications: AtomicBool,
+    pub(crate) enhance_enabled: AtomicBool,
 }
 
 #[derive(Default)]
@@ -69,6 +70,8 @@ impl PipelineState {
         let recording = Arc::new(control);
         self.show_notifications
             .store(config.show_notifications, Ordering::Relaxed);
+        self.enhance_enabled
+            .store(config.enhance_enabled, Ordering::Relaxed);
         *self.capture.lock().expect("capture mutex poisoned") = Some(recording.clone());
         recording
     }
@@ -154,15 +157,28 @@ pub(crate) fn publish_issue<R: Runtime>(app: &AppHandle<R>, issue: Option<Dictat
 }
 
 /// Текст для ручного копирования при недоступной или небезопасной вставке.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct ResultPayload {
+    text: String,
+    reason: &'static str,
+}
+
 #[derive(Default)]
 pub struct ResultText {
-    pub text: Mutex<Option<String>>,
+    pub(crate) latest: Mutex<Option<ResultPayload>>,
     // В Linux приложение обслуживает запросы вставки, пока жив владелец буфера.
     #[cfg(target_os = "linux")]
     clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
 impl ResultText {
+    fn replace(&self, text: String, reason: FallbackReason) {
+        *self.latest.lock().expect("result mutex poisoned") = Some(ResultPayload {
+            text,
+            reason: reason.message(),
+        });
+    }
+
     pub fn copy(&self, text: String) -> Result<(), String> {
         let mut clipboard =
             arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
@@ -572,9 +588,9 @@ async fn run_pipeline<R: Runtime>(
                 ?status,
                 "paste complete"
             );
-            delivery_outcome(status, gate, || {
+            delivery_outcome(status, gate, |reason| {
                 committed();
-                show_result_window(&worker_app, &text)
+                show_result_window(&worker_app, text, reason)
             })
         })
         .await
@@ -635,22 +651,28 @@ async fn run_pipeline<R: Runtime>(
 fn delivery_outcome(
     status: PasteStatus,
     gate: &paste::DeliveryGate,
-    show: impl FnOnce() -> bool,
+    show: impl FnOnce(FallbackReason) -> bool,
 ) -> DeliveryOutcome {
     match status {
         PasteStatus::Pasted => DeliveryOutcome::PasteSent,
         PasteStatus::ClipboardOnly => DeliveryOutcome::ClipboardOnly,
         PasteStatus::Cancelled => DeliveryOutcome::Cancelled,
         PasteStatus::RestoreFailed { needs_result } => {
-            if needs_result && gate.commit() && !show() {
+            if needs_result && gate.commit() && !show(FallbackReason::RestoreFailed) {
                 DeliveryOutcome::RestoreAndResultFailed
             } else {
                 DeliveryOutcome::RestoreFailed
             }
         }
-        PasteStatus::ResultWindow if !gate.commit() => DeliveryOutcome::Cancelled,
-        PasteStatus::ResultWindow if show() => DeliveryOutcome::ResultShown,
-        PasteStatus::ResultWindow => DeliveryOutcome::ResultFailed,
+        PasteStatus::ResultWindow(reason) => {
+            if !gate.commit() {
+                DeliveryOutcome::Cancelled
+            } else if show(reason) {
+                DeliveryOutcome::ResultShown
+            } else {
+                DeliveryOutcome::ResultFailed
+            }
+        }
     }
 }
 
@@ -679,7 +701,7 @@ fn dispatch_pipeline_event<R: Runtime>(app: &AppHandle<R>, event: AppEvent) {
 }
 
 fn report_issue<R: Runtime>(app: &AppHandle<R>, issue: DictationIssue) {
-    notifications::notify_error(app, &issue.message());
+    notifications::notify_issue(app, &issue);
     publish_issue(app, Some(issue));
 }
 
@@ -706,9 +728,13 @@ fn abort_pipeline<R: Runtime>(app: &AppHandle<R>) {
 
 /// Открывает или обновляет Result на рабочем потоке. Успех требует
 /// и показа окна, и передачи ему события с новым результатом.
-fn show_result_window<R: Runtime>(app: &AppHandle<R>, text: &str) -> bool {
+fn show_result_window<R: Runtime>(
+    app: &AppHandle<R>,
+    text: String,
+    reason: FallbackReason,
+) -> bool {
     let result = app.state::<ResultText>();
-    *result.text.lock().expect("result mutex poisoned") = Some(text.to_string());
+    result.replace(text, reason);
     let shown = if let Some(window) = app.get_webview_window("result") {
         app.emit_to("result", "result-text-updated", ())
             .and_then(|_| window.unminimize())
@@ -721,7 +747,7 @@ fn show_result_window<R: Runtime>(app: &AppHandle<R>, text: &str) -> bool {
     } else {
         WebviewWindowBuilder::new(app, "result", WebviewUrl::App("/result".into()))
             .title("VoiceDictator - Result")
-            .inner_size(400.0, 300.0)
+            .inner_size(420.0, 340.0)
             .always_on_top(true)
             .center()
             .resizable(true)
@@ -773,9 +799,11 @@ mod tests {
         assert!(!state.is_current(&first));
         assert!(state.is_current(&next));
         assert_eq!(
-            delivery_outcome(PasteStatus::ResultWindow, &first.delivery, || panic!(
-                "stale result"
-            )),
+            delivery_outcome(
+                PasteStatus::ResultWindow(FallbackReason::FocusChanged),
+                &first.delivery,
+                |_| panic!("stale result")
+            ),
             DeliveryOutcome::Cancelled
         );
         assert!(state.can_cancel_delivery());
@@ -814,7 +842,10 @@ mod tests {
         let status = PasteStatus::RestoreFailed { needs_result: true };
         for shown in [true, false] {
             let gate = paste::DeliveryGate::default();
-            let outcome = delivery_outcome(status.clone(), &gate, || shown);
+            let outcome = delivery_outcome(status.clone(), &gate, |reason| {
+                assert_eq!(reason, FallbackReason::RestoreFailed);
+                shown
+            });
             assert_eq!(
                 outcome,
                 if shown {
@@ -828,7 +859,7 @@ mod tests {
         let gate = paste::DeliveryGate::default();
         gate.cancel();
         assert_eq!(
-            delivery_outcome(status, &gate, || panic!("cancelled")),
+            delivery_outcome(status, &gate, |_| panic!("cancelled")),
             DeliveryOutcome::RestoreFailed
         );
     }
@@ -840,11 +871,16 @@ mod tests {
             (false, DeliveryOutcome::ResultFailed),
         ] {
             let gate = paste::DeliveryGate::default();
-            let result = delivery_outcome(PasteStatus::ResultWindow, &gate, || {
-                gate.cancel();
-                assert!(!gate.cancelled());
-                shown
-            });
+            let result = delivery_outcome(
+                PasteStatus::ResultWindow(FallbackReason::FocusTimeout),
+                &gate,
+                |reason| {
+                    assert_eq!(reason, FallbackReason::FocusTimeout);
+                    gate.cancel();
+                    assert!(!gate.cancelled());
+                    shown
+                },
+            );
             assert_eq!(result, expected);
         }
         for (status, expected) in [
@@ -859,7 +895,7 @@ mod tests {
             (PasteStatus::Cancelled, DeliveryOutcome::Cancelled),
         ] {
             assert_eq!(
-                delivery_outcome(status, &paste::DeliveryGate::default(), || panic!(
+                delivery_outcome(status, &paste::DeliveryGate::default(), |_| panic!(
                     "unexpected window"
                 )),
                 expected
@@ -897,16 +933,18 @@ mod tests {
     }
 
     #[test]
-    fn result_text_should_store_and_retrieve() {
-        // Given
+    fn result_text_and_reason_are_replaced_together() {
         let result = ResultText::default();
-        assert!(result.text.lock().unwrap().is_none());
-
-        // When
-        *result.text.lock().unwrap() = Some("Hello world".to_string());
-
-        // Then
-        assert_eq!(result.text.lock().unwrap().as_deref(), Some("Hello world"));
+        assert!(result.latest.lock().unwrap().is_none());
+        for (text, reason) in [
+            ("First", FallbackReason::FocusChanged),
+            ("Second", FallbackReason::ClipboardFormat),
+        ] {
+            result.replace(text.to_owned(), reason);
+            let payload = result.latest.lock().unwrap().clone().unwrap();
+            assert_eq!(payload.text, text);
+            assert_eq!(payload.reason, reason.message());
+        }
     }
 }
 

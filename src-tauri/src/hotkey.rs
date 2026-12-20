@@ -14,6 +14,12 @@ pub(crate) fn parse_hotkey(value: &str) -> Result<Shortcut, String> {
     if shortcut.key == tauri_plugin_global_shortcut::Code::NumpadEqual {
         return Err("Numpad Equal is not supported on Windows. Choose another key.".into());
     }
+    #[cfg(windows)]
+    if shortcut.key == tauri_plugin_global_shortcut::Code::KeyV
+        && shortcut.mods == tauri_plugin_global_shortcut::Modifiers::CONTROL
+    {
+        return Err("Ctrl+V is used to paste dictated text. Choose another hotkey.".into());
+    }
     Ok(shortcut)
 }
 

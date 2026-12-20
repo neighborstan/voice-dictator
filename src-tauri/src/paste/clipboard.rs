@@ -9,14 +9,21 @@ use windows_sys::Win32::Foundation::{
     GetLastError, GlobalFree, SetLastError, ERROR_SUCCESS, HGLOBAL, HWND,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GHND};
-use windows_sys::Win32::System::Ole::{CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+use windows_sys::Win32::System::Ole::{
+    CF_BITMAP, CF_DIB, CF_DIBV5, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 
-use super::PasteError;
+use super::{FallbackReason, FocusCheck, PasteError, WriteOutcome};
+
+// Суммарно для всех представлений, включая два DIB и PNG одного снимка экрана.
+const SNAPSHOT_LIMIT: usize = 128 * 1024 * 1024;
+const REGISTERED_FORMATS: &[&str] = &["PNG", "image/png", "HTML Format", "Rich Text Format"];
 
 /// Восстановление только по явной команде. При ручной вставке результат остаётся в буфере.
 pub(super) struct ClipboardLease {
@@ -28,36 +35,47 @@ pub(super) struct ClipboardLease {
 impl ClipboardLease {
     pub(super) fn try_write(
         text: &str,
-        can_write: impl FnOnce() -> bool,
-    ) -> super::Result<Option<Self>> {
+        can_write: impl FnOnce() -> FocusCheck,
+    ) -> WriteOutcome<Self> {
         let Some(text) = Block::unicode(text) else {
-            return Ok(None);
+            return Ok(Err(FallbackReason::ClipboardUnavailable));
         };
         let Some(owner) = OwnerWindow::new() else {
-            return Ok(None);
+            return Ok(Err(FallbackReason::ClipboardUnavailable));
         };
         let saved = {
-            let Some(mut locked) = owner.open() else {
-                return Ok(None);
+            let Some(before) = NonZeroU32::new(unsafe { GetClipboardSequenceNumber() }) else {
+                return Ok(Err(FallbackReason::ClipboardUnavailable));
             };
-            let Some(saved) = write_locked(&mut locked, text, can_write)? else {
-                return Ok(None);
+            let Some(mut locked) = owner.open_with_retry() else {
+                return Ok(Err(FallbackReason::ClipboardBusy));
             };
-            saved
+            // Стороннее копирование во время ожидания имеет приоритет.
+            if locked.version() != Some(before) {
+                return Ok(Err(FallbackReason::ClipboardChanged));
+            }
+            match write_locked(&mut locked, text, can_write)? {
+                Ok(saved) => saved,
+                Err(reason) => return Ok(Err(reason)),
+            }
         };
         // При CloseClipboard Windows добавляет синтезируемые форматы. Берём
         // итоговую версию только при сохранении уникального владельца вставки.
         let version = NonZeroU32::new(unsafe { GetClipboardSequenceNumber() });
         if unsafe { GetClipboardOwner() } != owner.0 {
-            return Ok(None);
+            return Ok(Err(FallbackReason::ClipboardChanged));
         }
-        Ok(Some(Self {
+        Ok(Ok(Self {
             owner,
             version: version.ok_or_else(|| {
                 PasteError::ClipboardUnavailable("cannot verify clipboard version".into())
             })?,
             saved,
         }))
+    }
+
+    pub(super) fn had_contents(&self) -> bool {
+        !self.saved.is_empty()
     }
 
     pub(super) fn is_current(&self) -> bool {
@@ -68,15 +86,11 @@ impl ClipboardLease {
 
     pub(super) fn restore(&mut self) -> super::Result<bool> {
         // Получатель мог ещё не закрыть буфер после Ctrl+V.
-        for delay_ms in [0, 10, 20, 40] {
-            if delay_ms != 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            if let Some(mut locked) = self.owner.open() {
-                return restore_locked(&mut locked, self.version, &mut self.saved);
-            }
-        }
-        Err(PasteError::ClipboardUnavailable("clipboard is busy".into()))
+        let mut locked = self
+            .owner
+            .open_with_retry()
+            .ok_or_else(|| PasteError::ClipboardUnavailable("clipboard is busy".into()))?;
+        restore_locked(&mut locked, self.version, &mut self.saved)
     }
 }
 
@@ -88,58 +102,92 @@ trait LockedClipboard {
     fn version(&self) -> Option<NonZeroU32>;
     fn owns_data(&self) -> bool;
     fn next_format(&self, after: u16) -> Option<u16>;
-    fn duplicate(&self, format: u16) -> Option<Self::Data>;
+    fn registered_name(&self, format: u16) -> Option<String>;
+    fn duplicate(&self, format: u16, remaining: &mut usize) -> Option<Self::Data>;
     fn clear(&mut self) -> bool;
     fn publish(&mut self, data: &mut Self::Data) -> bool;
 }
 
-fn snapshot<C: LockedClipboard>(clipboard: &C) -> Option<(NonZeroU32, Vec<C::Data>)> {
-    let before = clipboard.version()?;
+fn reserve_bytes(remaining: &mut usize, size: usize) -> Option<()> {
+    if size == 0 {
+        return None;
+    }
+    *remaining = remaining.checked_sub(size)?;
+    Some(())
+}
+
+fn snapshot<C: LockedClipboard>(
+    clipboard: &C,
+) -> Result<(NonZeroU32, Vec<C::Data>), FallbackReason> {
+    let before = clipboard
+        .version()
+        .ok_or(FallbackReason::ClipboardUnavailable)?;
     let mut formats = Vec::new();
     let mut format = 0;
     loop {
-        format = clipboard.next_format(format)?;
+        format = clipboard
+            .next_format(format)
+            .ok_or(FallbackReason::ClipboardUnavailable)?;
         if format == 0 {
             break;
         }
-        if !matches!(format, CF_UNICODETEXT | CF_TEXT | CF_OEMTEXT | CF_LOCALE)
-            || formats.contains(&format)
-        {
-            return None;
+        // EnumClipboardFormats перечисляет исходный DIB перед синтезируемым
+        // CF_BITMAP. Сам HBITMAP не является HGLOBAL, передавать его в GlobalLock нельзя.
+        let supported = match format {
+            CF_UNICODETEXT | CF_TEXT | CF_OEMTEXT | CF_LOCALE | CF_DIB | CF_DIBV5 => true,
+            CF_BITMAP => formats.contains(&CF_DIB) || formats.contains(&CF_DIBV5),
+            0xc000.. => clipboard.registered_name(format).is_some_and(|name| {
+                REGISTERED_FORMATS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&name))
+            }),
+            _ => false,
+        };
+        if !supported || formats.contains(&format) {
+            return Err(FallbackReason::ClipboardFormat);
         }
         formats.push(format);
     }
     if formats == [CF_LOCALE] {
-        return None;
+        return Err(FallbackReason::ClipboardFormat);
     }
 
-    // Учитываем и форматы, которые Windows синтезирует для обычного текста.
-    // До очистки готовы все копии, включая данные для отката при ошибке записи.
+    // Сохраняем исходный порядок. Windows снова синтезирует CF_BITMAP из DIB.
+    let mut remaining = SNAPSHOT_LIMIT;
     let saved = formats
         .into_iter()
-        .map(|format| clipboard.duplicate(format))
-        .collect::<Option<Vec<_>>>()?;
-    Some((before, saved))
+        .filter(|&format| format != CF_BITMAP)
+        .map(|format| clipboard.duplicate(format, &mut remaining))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(FallbackReason::ClipboardUnavailable)?;
+    Ok((before, saved))
 }
 
-// Ok(None) означает безопасный отказ от записи. Err означает, что исходный
-// буфер уже был очищен и вернуть его полностью не удалось.
+// Внутренний Err означает безопасный отказ от записи. Внешний Err означает,
+// что исходный буфер уже был очищен и вернуть его полностью не удалось.
 fn write_locked<C: LockedClipboard>(
     clipboard: &mut C,
     mut text: C::Data,
-    can_write: impl FnOnce() -> bool,
-) -> super::Result<Option<Vec<C::Data>>> {
-    let Some((before, mut saved)) = snapshot(clipboard) else {
-        return Ok(None);
+    can_write: impl FnOnce() -> FocusCheck,
+) -> WriteOutcome<Vec<C::Data>> {
+    let (before, mut saved) = match snapshot(clipboard) {
+        Ok(snapshot) => snapshot,
+        Err(reason) => return Ok(Err(reason)),
     };
-    if !can_write() || clipboard.version() != Some(before) || !clipboard.clear() {
-        return Ok(None);
+    if let Err(reason) = can_write() {
+        return Ok(Err(reason));
+    }
+    if clipboard.version() != Some(before) {
+        return Ok(Err(FallbackReason::ClipboardChanged));
+    }
+    if !clipboard.clear() {
+        return Ok(Err(FallbackReason::ClipboardUnavailable));
     }
     if !clipboard.publish(&mut text) {
         publish_saved(clipboard, &mut saved)?;
-        return Ok(None);
+        return Ok(Err(FallbackReason::ClipboardUnavailable));
     }
-    Ok(Some(saved))
+    Ok(Ok(saved))
 }
 
 fn restore_locked<C: LockedClipboard>(
@@ -219,6 +267,18 @@ impl OwnerWindow {
             Some(Open { owner: self })
         }
     }
+
+    fn open_with_retry(&self) -> Option<Open<'_>> {
+        for delay_ms in [0, 10, 20, 40] {
+            if delay_ms != 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if let Some(locked) = self.open() {
+                return Some(locked);
+            }
+        }
+        None
+    }
 }
 
 impl Drop for OwnerWindow {
@@ -262,8 +322,20 @@ impl LockedClipboard for Open<'_> {
         }
     }
 
-    fn duplicate(&self, format: u16) -> Option<Block> {
-        // SAFETY: только стандартные текстовые HGLOBAL. Чужой дескриптор
+    fn registered_name(&self, format: u16) -> Option<String> {
+        let mut name = [0u16; 64];
+        // SAFETY: длина указана в элементах UTF-16. Усечённое имя заведомо
+        // длиннее любого из разрешённых и не пройдёт точное сравнение.
+        let len =
+            unsafe { GetClipboardFormatNameW(format.into(), name.as_mut_ptr(), name.len() as i32) };
+        if len <= 0 {
+            return None;
+        }
+        String::from_utf16(&name[..len as usize]).ok()
+    }
+
+    fn duplicate(&self, format: u16, remaining: &mut usize) -> Option<Block> {
+        // SAFETY: только проверенные форматы HGLOBAL. Чужой дескриптор
         // действителен до очистки/закрытия буфера. Храним только собственную копию.
         unsafe {
             let source = GetClipboardData(format.into());
@@ -271,9 +343,7 @@ impl LockedClipboard for Open<'_> {
                 return None;
             }
             let size = GlobalSize(source);
-            if size == 0 || size > isize::MAX as usize {
-                return None;
-            }
+            reserve_bytes(remaining, size)?;
             let bytes = GlobalLock(source).cast::<u8>();
             if bytes.is_null() {
                 return None;
@@ -362,19 +432,26 @@ impl Drop for Block {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP};
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Ole::{CF_HDROP, CF_PALETTE};
 
     type Entry = (u16, &'static str);
     const ORIGINAL: Entry = (CF_UNICODETEXT, "Пример");
     const DICTATION: Entry = (CF_UNICODETEXT, "Диктовка");
+    const HTML: u16 = 0xc001;
+    const RTF: u16 = 0xc002;
+    const PNG: u16 = 0xc003;
+    const MIME_PNG: u16 = 0xc004;
 
     #[derive(Default)]
     struct Fake {
         entries: Vec<Entry>,
-        sequence: u32,
+        sequence: Cell<u32>,
         owned: bool,
         enumeration_failed: bool,
         unreadable: Option<u16>,
+        size_override: Option<usize>,
+        change_on_read: bool,
         clear_failed: bool,
         failed_writes: usize,
     }
@@ -383,7 +460,7 @@ mod tests {
         fn new(entries: Vec<Entry>) -> Self {
             Self {
                 entries,
-                sequence: 1,
+                sequence: Cell::new(1),
                 ..Self::default()
             }
         }
@@ -393,7 +470,7 @@ mod tests {
         type Data = Entry;
 
         fn version(&self) -> Option<NonZeroU32> {
-            NonZeroU32::new(self.sequence)
+            NonZeroU32::new(self.sequence.get())
         }
 
         fn owns_data(&self) -> bool {
@@ -412,18 +489,38 @@ mod tests {
             Some(self.entries.get(index).map_or(0, |entry| entry.0))
         }
 
-        fn duplicate(&self, format: u16) -> Option<Entry> {
+        fn registered_name(&self, format: u16) -> Option<String> {
+            Some(
+                match format {
+                    HTML => "HTML Format",
+                    RTF => "Rich Text Format",
+                    PNG => "png",
+                    MIME_PNG => "image/png",
+                    0xc005 => "HTML Format Extra",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        }
+
+        fn duplicate(&self, format: u16, remaining: &mut usize) -> Option<Entry> {
+            assert_ne!(format, CF_BITMAP);
             if self.unreadable == Some(format) {
                 return None;
             }
-            self.entries.iter().copied().find(|&(id, _)| id == format)
+            if self.change_on_read {
+                self.sequence.set(self.sequence.get() + 1);
+            }
+            let entry = self.entries.iter().copied().find(|&(id, _)| id == format)?;
+            reserve_bytes(remaining, self.size_override.unwrap_or(entry.1.len()))?;
+            Some(entry)
         }
 
         fn clear(&mut self) -> bool {
             if self.clear_failed {
                 return false;
             }
-            self.sequence += 1;
+            *self.sequence.get_mut() += 1;
             self.owned = true;
             self.entries.clear();
             true
@@ -434,14 +531,14 @@ mod tests {
                 self.failed_writes -= 1;
                 return false;
             }
-            self.sequence += 1;
+            *self.sequence.get_mut() += 1;
             self.entries.push(*data);
             true
         }
     }
 
     #[test]
-    fn restores_empty_clipboard_and_all_plain_text_formats() {
+    fn restore_should_preserve_all_supported_blocks_in_order() {
         for original in [
             vec![],
             vec![ORIGINAL],
@@ -451,9 +548,12 @@ mod tests {
                 (CF_OEMTEXT, "oem"),
                 (CF_LOCALE, "ru"),
             ],
+            vec![(HTML, "<b>Пример</b>"), (RTF, "formatted"), ORIGINAL],
+            vec![(PNG, "png"), (CF_DIBV5, "dib5"), (CF_DIB, "dib")],
+            vec![(MIME_PNG, "png")],
         ] {
             let mut clipboard = Fake::new(original.clone());
-            let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+            let mut saved = write_locked(&mut clipboard, DICTATION, || Ok(()))
                 .unwrap()
                 .unwrap();
             assert_eq!(clipboard.entries, [DICTATION]);
@@ -465,19 +565,64 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_should_leave_bitmap_synthesis_to_windows_when_dib_is_present() {
+        for dib in [CF_DIB, CF_DIBV5] {
+            let mut clipboard = Fake::new(vec![(dib, "pixels"), (CF_BITMAP, "synthesized")]);
+            let mut saved = write_locked(&mut clipboard, DICTATION, || Ok(()))
+                .unwrap()
+                .unwrap();
+            let version = clipboard.version().unwrap();
+            assert!(restore_locked(&mut clipboard, version, &mut saved).unwrap());
+            assert_eq!(clipboard.entries, [(dib, "pixels")]);
+        }
+    }
+
+    #[test]
+    fn snapshot_should_reject_oversized_or_empty_blocks_without_clearing() {
+        let entries = vec![(PNG, "png"), (CF_DIB, "dib")];
+        for size in [0, SNAPSHOT_LIMIT / 2 + 1, usize::MAX] {
+            let mut clipboard = Fake::new(entries.clone());
+            clipboard.size_override = Some(size);
+            assert_eq!(
+                write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+                Err(FallbackReason::ClipboardUnavailable)
+            );
+            assert_eq!(clipboard.entries, entries);
+            assert_eq!(clipboard.sequence.get(), 1);
+        }
+    }
+
+    #[test]
+    fn write_should_preserve_changed_clipboard_during_snapshot() {
+        let mut clipboard = Fake::new(vec![ORIGINAL]);
+        clipboard.change_on_read = true;
+        assert_eq!(
+            write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+            Err(FallbackReason::ClipboardChanged)
+        );
+        assert_eq!(clipboard.entries, [ORIGINAL]);
+        assert!(!clipboard.owned);
+    }
+
+    #[test]
     fn refuses_unsupported_and_mixed_formats_before_mutation() {
         for entries in [
-            vec![(CF_DIB, "image")],
+            vec![(CF_BITMAP, "bitmap")],
+            vec![(CF_BITMAP, "bitmap"), (CF_DIB, "dib")],
+            vec![(CF_DIBV5, "dib5"), (CF_PALETTE, "palette")],
             vec![(CF_HDROP, "files")],
-            vec![ORIGINAL, (0xc001, "html")],
+            vec![ORIGINAL, (0xc005, "not html")],
+            vec![(PNG, "png"), (0xffff, "unregistered")],
+            vec![ORIGINAL, ORIGINAL],
             vec![(CF_LOCALE, "locale only")],
         ] {
             let mut clipboard = Fake::new(entries.clone());
-            assert!(write_locked(&mut clipboard, DICTATION, || true)
-                .unwrap()
-                .is_none());
+            assert_eq!(
+                write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+                Err(FallbackReason::ClipboardFormat)
+            );
             assert_eq!(clipboard.entries, entries);
-            assert_eq!(clipboard.sequence, 1);
+            assert_eq!(clipboard.sequence.get(), 1);
         }
     }
 
@@ -485,46 +630,55 @@ mod tests {
     fn enumeration_failure_is_not_an_empty_clipboard() {
         let mut clipboard = Fake::new(vec![ORIGINAL]);
         clipboard.enumeration_failed = true;
-        assert!(write_locked(&mut clipboard, DICTATION, || true)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+            Err(FallbackReason::ClipboardUnavailable)
+        );
         assert_eq!(clipboard.entries, [ORIGINAL]);
     }
 
     #[test]
     fn incomplete_snapshot_cannot_be_overwritten() {
-        let entries = vec![ORIGINAL, (CF_TEXT, "ansi")];
+        let entries = vec![ORIGINAL, (HTML, "html")];
         let mut clipboard = Fake::new(entries.clone());
-        clipboard.unreadable = Some(CF_TEXT);
-        assert!(write_locked(&mut clipboard, DICTATION, || true)
-            .unwrap()
-            .is_none());
+        clipboard.unreadable = Some(HTML);
+        assert_eq!(
+            write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+            Err(FallbackReason::ClipboardUnavailable)
+        );
         assert_eq!(clipboard.entries, entries);
-        assert_eq!(clipboard.sequence, 1);
+        assert_eq!(clipboard.sequence.get(), 1);
     }
 
     #[test]
     fn cancellation_and_clear_error_leave_the_original_untouched() {
         let mut clipboard = Fake::new(vec![ORIGINAL]);
-        assert!(write_locked(&mut clipboard, DICTATION, || false)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            write_locked(&mut clipboard, DICTATION, || Err(
+                FallbackReason::FocusChanged
+            ))
+            .unwrap(),
+            Err(FallbackReason::FocusChanged)
+        );
         clipboard.clear_failed = true;
-        assert!(write_locked(&mut clipboard, DICTATION, || true)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+            Err(FallbackReason::ClipboardUnavailable)
+        );
         assert_eq!(clipboard.entries, [ORIGINAL]);
-        assert_eq!(clipboard.sequence, 1);
+        assert_eq!(clipboard.sequence.get(), 1);
     }
 
     #[test]
     fn failed_write_after_clear_rolls_back_the_snapshot() {
-        let mut clipboard = Fake::new(vec![ORIGINAL]);
+        let entries = vec![(PNG, "png"), (CF_DIBV5, "dib5")];
+        let mut clipboard = Fake::new(entries.clone());
         clipboard.failed_writes = 1;
-        assert!(write_locked(&mut clipboard, DICTATION, || true)
-            .unwrap()
-            .is_none());
-        assert_eq!(clipboard.entries, [ORIGINAL]);
+        assert_eq!(
+            write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+            Err(FallbackReason::ClipboardUnavailable)
+        );
+        assert_eq!(clipboard.entries, entries);
         assert_eq!(clipboard.failed_writes, 0);
     }
 
@@ -532,24 +686,25 @@ mod tests {
     fn failed_write_and_failed_rollback_should_report_the_loss() {
         let mut clipboard = Fake::new(vec![ORIGINAL]);
         clipboard.failed_writes = 3;
-        assert!(write_locked(&mut clipboard, DICTATION, || true).is_err());
+        assert!(write_locked(&mut clipboard, DICTATION, || Ok(())).is_err());
         assert_eq!(clipboard.failed_writes, 0);
     }
 
     #[test]
     fn unknown_version_allows_neither_write_nor_restore() {
         let mut clipboard = Fake::new(vec![ORIGINAL]);
-        clipboard.sequence = 0;
-        assert!(write_locked(&mut clipboard, DICTATION, || true)
-            .unwrap()
-            .is_none());
+        clipboard.sequence.set(0);
+        assert_eq!(
+            write_locked(&mut clipboard, DICTATION, || Ok(())).unwrap(),
+            Err(FallbackReason::ClipboardUnavailable)
+        );
         assert_eq!(clipboard.entries, [ORIGINAL]);
-        clipboard.sequence = 1;
-        let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+        clipboard.sequence.set(1);
+        let mut saved = write_locked(&mut clipboard, DICTATION, || Ok(()))
             .unwrap()
             .unwrap();
         let version = clipboard.version().unwrap();
-        clipboard.sequence = 0;
+        clipboard.sequence.set(0);
         assert!(restore_locked(&mut clipboard, version, &mut saved).is_err());
         assert_eq!(clipboard.entries, [DICTATION]);
     }
@@ -561,14 +716,14 @@ mod tests {
             (true, true, DICTATION),
             (false, true, (CF_HDROP, "new files")),
         ] {
-            let mut clipboard = Fake::new(vec![ORIGINAL]);
-            let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+            let mut clipboard = Fake::new(vec![(HTML, "formatted"), ORIGINAL]);
+            let mut saved = write_locked(&mut clipboard, DICTATION, || Ok(()))
                 .unwrap()
                 .unwrap();
             let version = clipboard.version().unwrap();
             clipboard.entries = vec![entry];
             clipboard.owned = same_owner;
-            clipboard.sequence += u32::from(changed);
+            *clipboard.sequence.get_mut() += u32::from(changed);
             assert!(!restore_locked(&mut clipboard, version, &mut saved).unwrap());
             assert_eq!(clipboard.entries, [entry]);
         }
@@ -577,7 +732,7 @@ mod tests {
     #[test]
     fn failure_to_restore_is_reported_and_other_formats_are_attempted() {
         let mut clipboard = Fake::new(vec![ORIGINAL, (CF_TEXT, "ansi")]);
-        let mut saved = write_locked(&mut clipboard, DICTATION, || true)
+        let mut saved = write_locked(&mut clipboard, DICTATION, || Ok(()))
             .unwrap()
             .unwrap();
         let version = clipboard.version().unwrap();

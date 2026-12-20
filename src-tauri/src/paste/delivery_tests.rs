@@ -2,8 +2,9 @@
 use super::*;
 use std::cell::Cell;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    WaitingForFocus,
     BeforeWrite,
     WaitingForInput,
     ModifierDown,
@@ -53,19 +54,30 @@ impl<'a> Fake<'a> {
 impl Desktop for Fake<'_> {
     type Lease = (u32, &'static str);
 
-    fn focused(&self) -> bool {
-        self.focus.get()
+    fn focused(&self) -> FocusCheck {
+        self.focus
+            .get()
+            .then_some(())
+            .ok_or(FallbackReason::FocusChanged)
     }
 
-    fn write(&self, text: &str, can_write: impl FnOnce() -> bool) -> Result<Option<Self::Lease>> {
+    fn write(
+        &self,
+        text: &str,
+        can_write: impl FnOnce() -> FocusCheck,
+    ) -> WriteOutcome<Self::Lease> {
         (self.step)(Step::BeforeWrite, self);
-        if !can_write() {
-            return Ok(None);
+        if let Err(reason) = can_write() {
+            return Ok(Err(reason));
         }
         let previous = self.clipboard.get();
         assert_eq!(text, "dictation");
         self.copy("dictation");
-        Ok(Some((self.revision.get(), previous)))
+        Ok(Ok((self.revision.get(), previous)))
+    }
+
+    fn had_contents(&self, lease: &Self::Lease) -> bool {
+        !lease.1.is_empty()
     }
 
     fn owns(&self, lease: &Self::Lease) -> bool {
@@ -105,6 +117,7 @@ impl Desktop for Fake<'_> {
 
     fn wait(&self, duration: Duration) {
         let step = match duration.as_millis() as u64 {
+            FOCUS_POLL_MS => Step::WaitingForFocus,
             PRE_PASTE_DELAY_MS => Step::WaitingForInput,
             RESTORE_DELAY_MS => Step::WaitingForRestore,
             _ => panic!("unexpected delay"),
@@ -159,10 +172,47 @@ fn late_cancel_finishes_exactly_one_paste_and_restores_the_original() {
 }
 
 #[test]
+fn return_to_original_field_can_succeed_before_clipboard_preparation() {
+    let checks = Cell::new(0);
+    let step = |at, desk: &Fake<'_>| {
+        if at == Step::WaitingForFocus {
+            assert_eq!(desk.clipboard.get(), "original");
+            assert_eq!(desk.keys.get(), 0);
+            checks.set(checks.get() + 1);
+            if checks.get() == 3 {
+                desk.focus.set(true);
+            }
+        }
+    };
+    let desk = Fake::new(&step);
+    desk.focus.set(false);
+    assert_eq!(desk.run(), PasteStatus::Pasted);
+    assert_eq!(checks.get(), 3);
+    assert_eq!(desk.commits.get(), 1);
+    assert_eq!(desk.clipboard.get(), "original");
+}
+
+#[test]
+fn cancel_during_focus_wait_never_writes_or_retries_input() {
+    let desk = Fake::new(&|step, desk| {
+        assert_eq!(step, Step::WaitingForFocus);
+        desk.gate.cancel();
+        desk.focus.set(true);
+    });
+    desk.focus.set(false);
+    assert_eq!(desk.run(), PasteStatus::Cancelled);
+    assert_eq!(desk.keys.get(), 0);
+    assert_eq!(desk.revision.get(), 0);
+}
+
+#[test]
 fn focus_change_suppresses_the_next_key_and_keeps_the_old_clipboard() {
-    let missing = Fake::new(&|_, _| panic!("should not touch the clipboard"));
+    let missing = Fake::new(&|step, _| assert_eq!(step, Step::WaitingForFocus));
     missing.focus.set(false);
-    assert_eq!(missing.run(), PasteStatus::ResultWindow);
+    assert_eq!(
+        missing.run(),
+        PasteStatus::ResultWindow(FallbackReason::FocusChanged)
+    );
     for changed_at in [Step::BeforeWrite, Step::WaitingForInput, Step::ModifierDown] {
         let hook = |step, desk: &Fake<'_>| {
             if step == changed_at {
@@ -170,7 +220,10 @@ fn focus_change_suppresses_the_next_key_and_keeps_the_old_clipboard() {
             }
         };
         let desk = Fake::new(&hook);
-        assert_eq!(desk.run(), PasteStatus::ResultWindow);
+        assert_eq!(
+            desk.run(),
+            PasteStatus::ResultWindow(FallbackReason::FocusChanged)
+        );
         assert_eq!(
             desk.keys.get(),
             usize::from(changed_at == Step::ModifierDown)
@@ -182,8 +235,16 @@ fn focus_change_suppresses_the_next_key_and_keeps_the_old_clipboard() {
 #[test]
 fn even_an_identical_new_copy_prevents_the_next_key_and_is_not_restored_over() {
     for (changed_at, keys, outcome) in [
-        (Step::WaitingForInput, 0, PasteStatus::ResultWindow),
-        (Step::ModifierDown, 1, PasteStatus::ResultWindow),
+        (
+            Step::WaitingForInput,
+            0,
+            PasteStatus::ResultWindow(FallbackReason::ClipboardChanged),
+        ),
+        (
+            Step::ModifierDown,
+            1,
+            PasteStatus::ResultWindow(FallbackReason::ClipboardChanged),
+        ),
         (Step::WaitingForRestore, 2, PasteStatus::Pasted),
     ] {
         let hook = |step, desk: &Fake<'_>| {
@@ -201,9 +262,18 @@ fn even_an_identical_new_copy_prevents_the_next_key_and_is_not_restored_over() {
 #[test]
 fn failed_input_only_offers_manual_paste_when_the_result_is_still_available() {
     let owned = Fake::new(&|_, _| {});
+    owned.clipboard.set("");
     owned.input_error.set(true);
     assert_eq!(owned.run(), PasteStatus::ClipboardOnly);
     assert_eq!(owned.clipboard.get(), "dictation");
+
+    let saved = Fake::new(&|_, _| {});
+    saved.input_error.set(true);
+    assert_eq!(
+        saved.run(),
+        PasteStatus::ResultWindow(FallbackReason::InputFailed)
+    );
+    assert_eq!(saved.clipboard.get(), "original");
 
     let changed = Fake::new(&|step, desk| {
         if step == Step::ModifierDown {
@@ -211,7 +281,10 @@ fn failed_input_only_offers_manual_paste_when_the_result_is_still_available() {
         }
     });
     changed.input_error.set(true);
-    assert_eq!(changed.run(), PasteStatus::ResultWindow);
+    assert_eq!(
+        changed.run(),
+        PasteStatus::ResultWindow(FallbackReason::InputFailed)
+    );
     assert_eq!(changed.clipboard.get(), "user");
 }
 

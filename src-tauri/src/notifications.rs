@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::api::ApiError;
+use crate::indicator::{self, Stage};
 use crate::pipeline::PipelineState;
 use crate::state::AppState;
 use crate::stt::SttError;
@@ -17,6 +18,8 @@ pub(crate) struct DictationIssue {
     pub title: &'static str,
     pub detail: String,
     action: Option<ApiAction>,
+    #[serde(skip)]
+    hint: &'static str,
     #[serde(skip)]
     pub(crate) rejected_key: bool,
 }
@@ -36,6 +39,7 @@ impl DictationIssue {
             title,
             detail: detail.into(),
             action: None,
+            hint: "See the tray for details",
             rejected_key: false,
         }
     }
@@ -56,13 +60,41 @@ impl DictationIssue {
             title,
             detail: error.to_string(),
             action,
+            hint: match error {
+                ApiError::AuthFailed | ApiError::InvalidKey => "API key rejected",
+                ApiError::CreditBalanceExhausted => "API credits exhausted",
+                ApiError::InsufficientQuota => "API quota exceeded",
+                ApiError::ApiKeySpendLimit => "API key spending limit",
+                ApiError::OrganizationSpendLimit => "Organization spending limit",
+                ApiError::OrganizationUsageLimit => "Organization usage limit",
+                ApiError::ProjectSpendLimit => "Project spending limit",
+                ApiError::BillingHardLimit => "API spending limit",
+                ApiError::RateLimited { .. } => "API rate limit",
+                ApiError::Http { status: 429 } => "API limit reached",
+                ApiError::Network => "Network error",
+                ApiError::Timeout | ApiError::ResponseTimeout { .. } => "Request timed out",
+                ApiError::ModelUnavailable => "Model unavailable",
+                ApiError::UnsupportedParameter => "Unsupported model settings",
+                _ => "API error — see the tray",
+            },
             rejected_key: matches!(error, ApiError::AuthFailed | ApiError::InvalidKey),
+        }
+    }
+
+    pub(crate) fn hotkey_unavailable() -> Self {
+        Self {
+            hint: "Choose a shortcut in Settings",
+            ..Self::local(
+                "Hotkey unavailable",
+                "Open Settings and save a different hotkey, or use the tray menu.",
+            )
         }
     }
 
     pub(crate) fn rejected_key() -> Self {
         Self {
             rejected_key: true,
+            hint: "Check your key in Settings",
             ..Self::local(
                 "API key rejected",
                 "Replace the saved key in Settings or check it again.",
@@ -71,7 +103,10 @@ impl DictationIssue {
     }
 
     pub(crate) fn no_speech() -> Self {
-        Self::local("No speech detected", "Check your microphone and try again.")
+        Self {
+            hint: "Check your microphone",
+            ..Self::local("No speech detected", "Check your microphone and try again.")
+        }
     }
 
     pub(crate) fn transcription(error: SttError) -> Self {
@@ -109,10 +144,42 @@ pub(crate) enum DeliveryOutcome {
     RestoreAndResultFailed,
 }
 
-/// Сообщает только о начале записи. Переход в Idle не определяет исход диктовки.
+// Idle сам по себе ничего не говорит об исходе диктовки.
+fn progress_stage(old: AppState, new: AppState, enhance: bool) -> Option<Stage> {
+    match (old, new) {
+        (AppState::Idle, AppState::Recording) => Some(Stage::Recording),
+        (AppState::Recording, AppState::Transcribing) => Some(Stage::Transcribing),
+        (AppState::Transcribing, AppState::Enhancing) if enhance => Some(Stage::Enhancing),
+        (AppState::Enhancing, AppState::Pasting) => Some(Stage::Pasting),
+        _ => None,
+    }
+}
+
 pub fn notify_state_change<R: Runtime>(app: &AppHandle<R>, old: AppState, new: AppState) {
-    if let Some(body) = state_message(old, new, notifications_enabled(app)) {
+    let enabled = notifications_enabled(app);
+    if enabled {
+        let enhance = app
+            .state::<PipelineState>()
+            .enhance_enabled
+            .load(Ordering::Relaxed);
+        if progress_stage(old, new, enhance).is_some_and(|stage| indicator::show(app, stage)) {
+            return;
+        }
+    }
+    if let Some(body) = state_message(old, new, enabled) {
         send_notification(app, TITLE, body);
+    }
+}
+
+pub(crate) fn notify_issue<R: Runtime>(app: &AppHandle<R>, issue: &DictationIssue) {
+    if !indicator::show(
+        app,
+        Stage::Error {
+            title: issue.title,
+            hint: issue.hint,
+        },
+    ) {
+        notify_error(app, &issue.message());
     }
 }
 
@@ -155,9 +222,50 @@ pub(crate) fn notify_delivery<R: Runtime>(
     outcome: DeliveryOutcome,
     issue: Option<&DictationIssue>,
 ) {
-    if let Some((title, body)) = result_message(outcome, notifications_enabled(app), issue) {
+    if let Some((title, body)) =
+        delivery_fallback(outcome, notifications_enabled(app), issue, |stage| {
+            indicator::show(app, stage)
+        })
+    {
         send_notification(app, title, &body);
     }
+}
+
+fn delivery_fallback(
+    outcome: DeliveryOutcome,
+    enabled: bool,
+    issue: Option<&DictationIssue>,
+    show: impl FnOnce(Stage) -> bool,
+) -> Option<(&'static str, String)> {
+    let message = result_message(outcome, enabled, issue)?;
+    let unedited = |stage, hint| match issue {
+        Some(warning) => Stage::Error {
+            title: warning.hint,
+            hint,
+        },
+        None => stage,
+    };
+    let stage = match outcome {
+        DeliveryOutcome::PasteSent => unedited(Stage::PasteSent, "Unedited · Paste command sent"),
+        DeliveryOutcome::ClipboardOnly => {
+            unedited(Stage::Clipboard, "Unedited · Press Ctrl+V to paste")
+        }
+        DeliveryOutcome::ResultShown => unedited(Stage::Result, "Unedited · Copy from Result"),
+        DeliveryOutcome::Cancelled => Stage::Cancelled,
+        DeliveryOutcome::ResultFailed => Stage::Error {
+            title: "Could not open Result",
+            hint: "See the tray for details",
+        },
+        DeliveryOutcome::RestoreFailed => Stage::Error {
+            title: "Clipboard restore failed",
+            hint: "Check your clipboard",
+        },
+        DeliveryOutcome::RestoreAndResultFailed => Stage::Error {
+            title: "Clipboard restore failed",
+            hint: "Could not open Result",
+        },
+    };
+    (!show(stage)).then_some(message)
 }
 
 fn result_message(
@@ -349,7 +457,68 @@ mod tests {
     }
 
     #[test]
-    fn state_changes_should_only_announce_recording_start_when_enabled() {
+    fn indicator_replaces_native_delivery_messages_even_with_a_warning() {
+        let sent = DeliveryOutcome::PasteSent;
+        assert!(delivery_fallback(sent, false, None, |_| panic!("disabled")).is_none());
+        for outcome in [
+            sent,
+            DeliveryOutcome::ResultShown,
+            DeliveryOutcome::ClipboardOnly,
+            DeliveryOutcome::RestoreFailed,
+        ] {
+            for warning in [None, Some(ApiError::Network)] {
+                let issue = delivery_issue(outcome, warning);
+                let mut shown = None;
+                let fallback = delivery_fallback(outcome, true, issue.as_ref(), |stage| {
+                    shown = Some(stage);
+                    true
+                });
+                assert!(fallback.is_none());
+                assert!(shown.is_some());
+                if outcome == sent && warning.is_some() {
+                    assert_eq!(
+                        shown,
+                        Some(Stage::Error {
+                            title: "Network error",
+                            hint: "Unedited · Paste command sent"
+                        })
+                    );
+                }
+                assert_eq!(
+                    delivery_fallback(outcome, true, issue.as_ref(), |_| false),
+                    result_message(outcome, true, issue.as_ref())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indicator_shows_active_stages_without_claiming_an_outcome() {
+        use AppState::*;
+        assert_eq!(
+            progress_stage(Idle, Recording, false),
+            Some(Stage::Recording)
+        );
+        assert_eq!(
+            progress_stage(Recording, Transcribing, true),
+            Some(Stage::Transcribing)
+        );
+        assert_eq!(progress_stage(Transcribing, Enhancing, false), None);
+        assert_eq!(
+            progress_stage(Transcribing, Enhancing, true),
+            Some(Stage::Enhancing)
+        );
+        assert_eq!(
+            progress_stage(Enhancing, Pasting, false),
+            Some(Stage::Pasting)
+        );
+        for old in [Transcribing, Enhancing, Pasting, Error] {
+            assert_eq!(progress_stage(old, Idle, true), None);
+        }
+    }
+
+    #[test]
+    fn fallback_notification_only_announces_recording_start_when_enabled() {
         let states = [
             AppState::Idle,
             AppState::Recording,
