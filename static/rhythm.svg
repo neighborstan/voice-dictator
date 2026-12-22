@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 32 32" role="img" aria-labelledby="name">
+  <title id="name">Voice Dictator · Ритм · Графит</title>
+  <defs>
+    <linearGradient id="graphite" x1="0.05" x2="0.86" y1="0" y2="1">
+      <stop stop-color="#5a7492"/>
+      <stop offset="0.75" stop-color="#26394f"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="0.48" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#08162a" stop-opacity="0.05"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" fill="url(#graphite)"/>
+  <rect width="32" height="32" fill="url(#face)"/>
+  <path d="M.5 31.5V.5h31" fill="none" stroke="#fff" stroke-opacity="0.28"/>
+  <path d="M.5 31.5h31V.5" fill="none" stroke="#101720" stroke-opacity="0.42"/>
+  <path d="M5.5 13v5m5-9v13m5-16v20m5-15v10m5-8v4" fill="none" stroke="#fff" stroke-width="2.9" stroke-linecap="square"/>
+</svg>

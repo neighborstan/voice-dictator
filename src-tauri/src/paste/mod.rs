@@ -45,7 +45,8 @@ pub(super) type WriteOutcome<T> = Result<std::result::Result<T, FallbackReason>>
 type FocusCheck = std::result::Result<(), FallbackReason>;
 
 /// В журнал и окно передаём только категорию. Данные поля и буфера остаются у ОС.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum FallbackReason {
     #[cfg(not(windows))]
@@ -62,29 +63,6 @@ pub(crate) enum FallbackReason {
     ClipboardUnavailable,
     RestoreFailed,
     InputFailed,
-}
-
-impl FallbackReason {
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            #[cfg(not(windows))]
-            Self::ManualCopy => "Copy the text and paste it into your editor.",
-            Self::NoTarget => "No text field could be identified when recording started.",
-            Self::FocusTimeout => "Windows took too long to confirm the text field.",
-            Self::UnsupportedField => "Windows could not identify an editable text field.",
-            Self::Password => "Automatic paste is disabled for password fields.",
-            Self::FocusChanged => "The original text field no longer has focus.",
-            Self::FocusUnavailable => "The original text field could not be verified.",
-            Self::ClipboardBusy => "Another app is using the clipboard.",
-            Self::ClipboardFormat => "The current clipboard format cannot be safely restored.",
-            Self::ClipboardChanged => {
-                "The clipboard changed or could not be verified before paste."
-            }
-            Self::ClipboardUnavailable => "The clipboard could not be prepared for paste.",
-            Self::RestoreFailed => "The previous clipboard contents could not be restored.",
-            Self::InputFailed => "Windows could not send the paste command.",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

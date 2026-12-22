@@ -23,6 +23,8 @@ pub(crate) enum KeyStatus {
 struct State {
     revision: u64,
     status: KeyStatus,
+    // Повторная проверка не заменяет ключ и не отменяет предыдущий HTTP 401.
+    rejected: bool,
 }
 
 #[derive(Default)]
@@ -34,8 +36,17 @@ impl KeyCheck {
     }
 
     pub(crate) fn begin(&self) -> u64 {
+        self.start(false)
+    }
+
+    pub(crate) fn recheck(&self) -> u64 {
+        self.start(true)
+    }
+
+    fn start(&self, same_key: bool) -> u64 {
         let mut state = self.lock();
         state.revision = state.revision.wrapping_add(1);
+        state.rejected &= same_key;
         state.status = KeyStatus::Checking;
         state.revision
     }
@@ -45,12 +56,24 @@ impl KeyCheck {
         if state.revision != revision || state.status != KeyStatus::Checking {
             return false;
         }
+        if !matches!(status, KeyStatus::Unverified { .. }) {
+            state.rejected = status == KeyStatus::Rejected;
+        }
         state.status = status;
         true
     }
 
     pub(crate) fn status(&self) -> KeyStatus {
         self.lock().status.clone()
+    }
+
+    pub(crate) fn access_status(&self) -> KeyStatus {
+        let state = self.lock();
+        if state.rejected {
+            KeyStatus::Rejected
+        } else {
+            state.status.clone()
+        }
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -65,6 +88,7 @@ impl KeyCheck {
         }
         state.revision = state.revision.wrapping_add(1);
         state.status = KeyStatus::Rejected;
+        state.rejected = true;
         true
     }
 }
@@ -87,6 +111,28 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn retry_after_401_cannot_reenable_capture_until_acceptance_or_replacement() {
+        let check = KeyCheck::default();
+        let offline = KeyStatus::Unverified {
+            message: "network error".into(),
+        };
+        assert!(check.finish(check.begin(), offline.clone()));
+        assert_eq!(check.access_status(), offline);
+        assert!(check.reject(check.revision()));
+        let retry = check.recheck();
+        assert_eq!(check.status(), KeyStatus::Checking);
+        assert_eq!(check.access_status(), KeyStatus::Rejected);
+        assert!(check.finish(retry, offline.clone()));
+        assert_eq!(check.status(), offline);
+        assert_eq!(check.access_status(), KeyStatus::Rejected);
+        assert!(check.finish(check.recheck(), KeyStatus::Accepted));
+        assert_eq!(check.access_status(), KeyStatus::Accepted);
+        assert!(check.reject(check.revision()));
+        assert!(check.finish(check.begin(), offline.clone()));
+        assert_eq!(check.access_status(), offline);
+    }
 
     #[test]
     fn new_check_should_supersede_old_results_and_old_dictation_rejections() {

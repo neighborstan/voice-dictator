@@ -1,4 +1,4 @@
-//! Один индикатор на весь сеанс. В WebView уходят только этап и время.
+//! Один индикатор на весь сеанс. В WebView уходят только описание этапа, вид и время.
 
 #[cfg(not(windows))]
 use tauri::AppHandle;
@@ -13,8 +13,10 @@ pub(crate) enum Stage {
     Recording,
     Transcribing,
     Enhancing,
-    Pasting,
-    PasteSent,
+    Done,
+    Peek {
+        hint: &'static str,
+    },
     Result,
     Clipboard,
     Cancelled,
@@ -31,7 +33,10 @@ pub(crate) struct Indicator {
 }
 
 #[cfg(windows)]
-pub(crate) use desktop::{setup, show};
+pub(crate) use desktop::{dismiss_docked, peek, refresh, setup, show};
+
+#[cfg(not(windows))]
+pub(crate) fn refresh<R: Runtime>(_: &AppHandle<R>) {}
 
 #[cfg(not(windows))]
 pub(crate) fn setup<R: Runtime>(_: &AppHandle<R>) {}
@@ -57,33 +62,43 @@ pub(crate) async fn get_indicator<R: Runtime>(window: WebviewWindow<R>) {
 #[cfg(windows)]
 mod desktop {
     use super::{Indicator, Stage};
+    use crate::config::settings::Settings;
+    use crate::pipeline::PipelineState;
+    use crate::tray::geometry::{
+        self, Dock, Placement, INDICATOR_HEIGHT as HEIGHT, INDICATOR_WIDTH as WIDTH,
+    };
     use std::time::{Duration, Instant};
     use tauri::{
         AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     };
-    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_HIDEWINDOW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SetWindowPos, HWND_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW,
     };
 
     pub(super) const LABEL: &str = "indicator";
     const EVENT: &str = "indicator-changed";
-    const WIDTH: f64 = 336.0;
-    const HEIGHT: f64 = 82.0;
     const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
+    const LEAVE_GRACE: Duration = Duration::from_millis(320);
 
     impl Stage {
         fn timeout(self) -> Option<Duration> {
             let seconds = match self {
-                Self::Recording | Self::Transcribing | Self::Enhancing | Self::Pasting => {
-                    return None
-                }
-                Self::Startup | Self::Result | Self::Clipboard => 4,
-                Self::Error { .. } => 6,
-                Self::PasteSent | Self::Cancelled => 2,
+                Self::Recording | Self::Transcribing | Self::Enhancing => return None,
+                Self::Peek { .. } => return Some(LEAVE_GRACE),
+                Self::Startup => 3,
+                Self::Result | Self::Clipboard => 4,
+                Self::Error { .. } => 5,
+                Self::Done | Self::Cancelled => 2,
             };
             Some(Duration::from_secs(seconds))
+        }
+
+        fn dock(self) -> Dock {
+            match self {
+                Self::Startup | Self::Peek { .. } => Dock::Tray,
+                _ => Dock::Center,
+            }
         }
     }
 
@@ -92,57 +107,66 @@ mod desktop {
         ready: bool,
         loading_until: Option<Instant>,
         revision: u64,
-        current: Option<(Stage, Instant)>,
+        stage: Option<Stage>,
+        layout: Option<Placement>,
+        deadline: Option<Instant>,
     }
 
-    #[derive(Clone, Copy, serde::Serialize)]
+    #[derive(Clone, serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Frame {
         revision: u64,
         stage: Option<Stage>,
         elapsed_ms: u64,
+        language: String,
+        theme: String,
+        hidden_icon: bool,
+        tip: Option<i32>,
     }
 
     impl Status {
         fn update(&mut self, stage: Stage, now: Instant) -> bool {
-            let available = self
-                .loading_until
-                .is_some_and(|until| self.ready || now < until);
+            let available = self.ready || self.loading_until.is_some_and(|until| now < until);
             self.revision += 1;
-            // Если страница не ответила, возвращаемся к уведомлениям ОС.
-            // Поздняя подписка восстанавливает только продолжающийся этап.
-            self.current = (available || stage.timeout().is_none()).then_some((stage, now));
+            // После начала записи положение фиксировано до конца выдачи.
+            if stage == Stage::Recording || self.stage.is_none_or(|old| old.dock() != stage.dock())
+            {
+                self.layout = None;
+            }
+            self.deadline = None;
+            self.stage = (available || stage.timeout().is_none()).then_some(stage);
             available
         }
 
-        fn frame(&self) -> Option<Frame> {
-            let (stage, start) = self.current?;
-            self.ready.then(|| Frame {
-                revision: self.revision,
-                stage: Some(stage),
-                elapsed_ms: start.elapsed().as_millis() as u64,
-            })
+        fn clear(&mut self) {
+            self.revision += 1;
+            self.stage = None;
+            self.layout = None;
+            self.deadline = None;
         }
 
-        fn expire(&mut self, revision: u64) -> Option<Frame> {
+        fn tick(&mut self, revision: u64, now: Instant, hovered: bool) -> bool {
             if self.revision != revision {
-                return None;
+                return false;
             }
-            self.current.take()?;
-            self.revision += 1;
-            Some(Frame {
-                revision: self.revision,
-                stage: None,
-                elapsed_ms: 0,
-            })
+            let Some(deadline) = self.deadline else {
+                return false;
+            };
+            if hovered {
+                self.deadline = Some(deadline.max(now + LEAVE_GRACE));
+            } else if now >= deadline {
+                self.clear();
+                return false;
+            }
+            true
         }
     }
 
     pub(crate) fn setup<R: Runtime>(app: &AppHandle<R>) {
         // Создаём в setup, а не в обработчике хоткея или синхронном IPC.
         let result = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("/indicator".into()))
-            .title("VoiceDictator")
-            .inner_size(WIDTH, HEIGHT)
+            .title("Voice Dictator")
+            .inner_size(WIDTH + 24., HEIGHT + 24.)
             .visible(false)
             .focused(false)
             .focusable(false)
@@ -155,128 +179,219 @@ mod desktop {
             .disable_drag_drop_handler()
             .build();
         match result {
+            Ok(window) if window.set_ignore_cursor_events(true).is_ok() => {
+                app.state::<Indicator>()
+                    .state
+                    .lock()
+                    .expect("indicator mutex poisoned")
+                    .loading_until = Some(Instant::now() + LOAD_TIMEOUT);
+            }
             Ok(window) => {
-                if window.set_ignore_cursor_events(true).is_err() {
-                    tracing::warn!("could not make indicator click-through");
-                    let _ = window.destroy();
-                } else {
-                    app.state::<Indicator>()
-                        .state
-                        .lock()
-                        .expect("indicator mutex poisoned")
-                        .loading_until = Some(Instant::now() + LOAD_TIMEOUT);
-                }
+                tracing::warn!("could not make indicator click-through");
+                let _ = window.destroy();
             }
             Err(_) => tracing::warn!("could not create indicator"),
         }
     }
 
     pub(super) fn ready<R: Runtime>(app: &AppHandle<R>) {
-        let model = app.state::<Indicator>();
-        let frame = {
-            let mut state = model.state.lock().expect("indicator mutex poisoned");
-            state.ready = true;
-            state.frame()
-        };
-        if let (Some(frame), Some(window)) = (frame, app.get_webview_window(LABEL)) {
-            display(&window, frame);
-        }
+        app.state::<Indicator>()
+            .state
+            .lock()
+            .expect("indicator mutex poisoned")
+            .ready = true;
+        display(app);
     }
 
     pub(crate) fn show<R: Runtime>(app: &AppHandle<R>, stage: Stage) -> bool {
-        let Some(window) = app.get_webview_window(LABEL) else {
+        if app.get_webview_window(LABEL).is_none() {
             return false;
-        };
-        let model = app.state::<Indicator>();
-        let frame = {
+        }
+        {
+            let model = app.state::<Indicator>();
             let mut state = model.state.lock().expect("indicator mutex poisoned");
             if !state.update(stage, Instant::now()) {
                 return false;
             }
-            state.frame()
-        };
-        frame.is_none_or(|frame| display(&window, frame))
+            // Таймер временного сообщения стартует, только когда WebView загрузился.
+            if !state.ready {
+                return true;
+            }
+        }
+        display(app)
     }
 
-    fn display<R: Runtime>(window: &WebviewWindow<R>, frame: Frame) -> bool {
-        if window.emit_to(LABEL, EVENT, frame).is_err() || !position(window, true) {
+    /// Наведение никогда не замещает ход диктовки и не создаёт второе окно.
+    pub(crate) fn peek<R: Runtime>(app: &AppHandle<R>, hint: &'static str) -> bool {
+        let model = app.state::<Indicator>();
+        {
+            let state = model.state.lock().expect("indicator mutex poisoned");
+            if !state.ready {
+                return false;
+            }
+            if state.stage.is_some() {
+                return true;
+            }
+        }
+        show(app, Stage::Peek { hint })
+    }
+
+    pub(crate) fn dismiss_docked<R: Runtime>(app: &AppHandle<R>) {
+        let model = app.state::<Indicator>();
+        {
+            let mut state = model.state.lock().expect("indicator mutex poisoned");
+            if !state.stage.is_some_and(|s| s.dock() == Dock::Tray) {
+                return;
+            }
+            state.clear();
+        }
+        hide(app);
+    }
+
+    pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
+        let Some(window) = app.get_webview_window(LABEL) else {
+            return;
+        };
+        let _ = publish(&window);
+    }
+
+    fn publish<R: Runtime>(window: &WebviewWindow<R>) -> bool {
+        let app = window.app_handle();
+        let config = app.state::<Settings>().current();
+        let elapsed_ms = app.state::<PipelineState>().elapsed_ms();
+        let model = app.state::<Indicator>();
+        let frame = {
+            let state = model.state.lock().expect("indicator mutex poisoned");
+            if !state.ready {
+                return false;
+            }
+            Frame {
+                revision: state.revision,
+                stage: state.stage.map(|stage| {
+                    crate::notifications::localized_stage(stage, config.ui_language == "ru")
+                }),
+                language: config.ui_language,
+                theme: config.theme,
+                elapsed_ms,
+                hidden_icon: state.layout.is_some_and(|p| p.hidden_icon),
+                tip: state.layout.and_then(|p| p.tip),
+            }
+        };
+        window.emit_to(LABEL, EVENT, frame).is_ok()
+    }
+
+    fn display<R: Runtime>(app: &AppHandle<R>) -> bool {
+        let Some(window) = app.get_webview_window(LABEL) else {
+            return false;
+        };
+        let model = app.state::<Indicator>();
+        let (stage, revision, previous) = {
+            let state = model.state.lock().expect("indicator mutex poisoned");
+            let Some(stage) = state.stage else {
+                return false;
+            };
+            (stage, state.revision, state.layout)
+        };
+        let Some(layout) =
+            previous.or_else(|| geometry::placement(app, stage.dock(), WIDTH, HEIGHT))
+        else {
+            model
+                .state
+                .lock()
+                .expect("indicator mutex poisoned")
+                .clear();
+            hide(app);
+            return false;
+        };
+        let timeout = stage.timeout();
+        {
+            let mut state = model.state.lock().expect("indicator mutex poisoned");
+            state.layout = Some(layout);
+            state.deadline = timeout.map(|wait| Instant::now() + wait);
+        }
+        if !publish(&window) || !position(&window, Some(layout)) {
             tracing::warn!("could not show indicator");
-            position(window, false);
+            model
+                .state
+                .lock()
+                .expect("indicator mutex poisoned")
+                .clear();
+            hide(app);
             return false;
         }
-        if let Some(timeout) = frame.stage.and_then(Stage::timeout) {
-            let window = window.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(timeout).await;
-                let app = window.app_handle().clone();
-                // Сверка и скрытие проходят в одной очереди с новым хоткеем.
-                let _ = app.run_on_main_thread(move || {
-                    let current = window
-                        .state::<Indicator>()
-                        .state
-                        .lock()
-                        .expect("indicator mutex poisoned")
-                        .expire(frame.revision);
-                    if let Some(clear) = current {
-                        position(&window, false);
-                        let _ = window.emit_to(LABEL, EVENT, clear);
-                    }
-                });
-            });
+        if let Some(wait) = timeout {
+            start_expiry(app.clone(), revision, wait);
         }
         true
     }
 
-    fn placement(x: i32, y: i32, width: u32, height: u32, scale: f64) -> (i32, i32, i32, i32) {
-        let w = (WIDTH * scale).round() as i32;
-        let h = (HEIGHT * scale).round() as i32;
-        let left = x + (width as i32 - w).max(0) / 2;
-        let top = y + (height as i32 - h - (12.0 * scale).round() as i32).max(0);
-        (left, top, w, h)
-    }
-
-    fn active_monitor<R: Runtime>(window: &WebviewWindow<R>) -> Option<tauri::Monitor> {
-        let mut rect = RECT::default();
-        // SAFETY: читаем только границы активного окна в локальную структуру.
-        if unsafe { GetWindowRect(GetForegroundWindow(), &mut rect) } != 0 {
-            let x = (f64::from(rect.left) + f64::from(rect.right)) / 2.0;
-            let y = (f64::from(rect.top) + f64::from(rect.bottom)) / 2.0;
-            if let Ok(Some(monitor)) = window.monitor_from_point(x, y) {
-                return Some(monitor);
+    fn start_expiry<R: Runtime>(app: AppHandle<R>, revision: u64, wait: Duration) {
+        tauri::async_runtime::spawn(async move {
+            // До срока истечения следим лишь за последними 320 мс. Все проверки
+            // и скрытие проходят в той же очереди, что и следующий хоткей.
+            tokio::time::sleep(wait.saturating_sub(LEAVE_GRACE)).await;
+            loop {
+                let handle = app.clone();
+                let (send, recv) = tokio::sync::oneshot::channel();
+                if app
+                    .run_on_main_thread(move || {
+                        let _ = send.send(check_expiry(&handle, revision));
+                    })
+                    .is_err()
+                    || !recv.await.unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
             }
-        }
-        window
-            .cursor_position()
-            .ok()
-            .and_then(|p| window.monitor_from_point(p.x, p.y).ok().flatten())
-            .or_else(|| window.primary_monitor().ok().flatten())
+        });
     }
 
-    fn position<R: Runtime>(window: &WebviewWindow<R>, visible: bool) -> bool {
+    fn check_expiry<R: Runtime>(app: &AppHandle<R>, revision: u64) -> bool {
+        let model = app.state::<Indicator>();
+        let panel = {
+            let state = model.state.lock().expect("indicator mutex poisoned");
+            if state.revision != revision {
+                return false;
+            }
+            let Some(layout) = state.layout else {
+                return false;
+            };
+            layout.panel
+        };
+        let hovered = app.cursor_position().is_ok_and(|pos| {
+            let (x, y) = (pos.x as i32, pos.y as i32);
+            panel.contains(x, y) || geometry::tray_rect(app).is_some_and(|icon| icon.contains(x, y))
+        });
+        let mut state = model.state.lock().expect("indicator mutex poisoned");
+        if state.revision != revision {
+            return false;
+        }
+        if state.tick(revision, Instant::now(), hovered) {
+            return true;
+        }
+        drop(state);
+        hide(app);
+        false
+    }
+
+    fn hide<R: Runtime>(app: &AppHandle<R>) {
+        if let Some(window) = app.get_webview_window(LABEL) {
+            position(&window, None);
+            publish(&window);
+        }
+    }
+
+    fn position<R: Runtime>(window: &WebviewWindow<R>, layout: Option<Placement>) -> bool {
         let Ok(hwnd) = window.hwnd() else {
             return false;
         };
-        let (x, y, width, height, flags) = if visible {
-            let Some(monitor) = active_monitor(window) else {
-                return false;
-            };
-            let area = monitor.work_area();
-            let (x, y, w, h) = placement(
-                area.position.x,
-                area.position.y,
-                area.size.width,
-                area.size.height,
-                monitor.scale_factor(),
-            );
-            (x, y, w, h, SWP_SHOWWINDOW)
-        } else {
-            (
-                0,
-                0,
-                0,
-                0,
+        let (bounds, flags) = match layout {
+            Some(p) => (p.window, SWP_SHOWWINDOW),
+            None => (
+                geometry::Bounds::default(),
                 SWP_HIDEWINDOW | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
-            )
+            ),
         };
         // SAFETY: HWND получен от текущего WebView на главном потоке.
         // SWP_NOACTIVATE обязателен при каждом показе, включая повторные.
@@ -284,10 +399,10 @@ mod desktop {
             SetWindowPos(
                 hwnd.0,
                 HWND_TOPMOST,
-                x,
-                y,
-                width,
-                height,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
                 SWP_NOACTIVATE | flags,
             ) != 0
         }
@@ -306,9 +421,8 @@ mod desktop {
             };
             assert!(status.update(Stage::Startup, now));
             assert!(status.update(Stage::Recording, now));
-            assert!(status.frame().is_none());
-            status.ready = true;
-            assert_eq!(status.frame().unwrap().stage, Some(Stage::Recording));
+            assert_eq!(status.stage, Some(Stage::Recording));
+            assert!(status.deadline.is_none());
         }
 
         #[test]
@@ -325,10 +439,10 @@ mod desktop {
                 },
                 now
             ));
-            assert!(status.current.is_none());
+            assert!(status.stage.is_none());
             assert!(!status.update(Stage::Transcribing, now));
             status.ready = true;
-            assert_eq!(status.frame().unwrap().stage, Some(Stage::Transcribing));
+            assert_eq!(status.stage, Some(Stage::Transcribing));
             assert!(status.update(Stage::Result, now));
         }
 
@@ -337,55 +451,57 @@ mod desktop {
             let now = Instant::now();
             let mut status = Status {
                 ready: true,
-                loading_until: Some(now),
                 ..Default::default()
             };
             status.update(Stage::Result, now);
-            let first = status.frame().unwrap();
+            let revision = status.revision;
             status.update(Stage::Recording, now);
-            assert!(status.expire(first.revision).is_none());
+            assert!(!status.tick(revision, now + Duration::from_secs(9), false));
+            assert_eq!(status.stage, Some(Stage::Recording));
             status.update(Stage::Result, now);
-            let latest = status.frame().unwrap();
-            assert!(status.expire(first.revision).is_none());
-            let clear = status.expire(latest.revision).unwrap();
-            assert!(clear.stage.is_none());
-            assert!(status.frame().is_none());
-            status.update(Stage::Recording, now);
-            let next = status.frame().unwrap();
-            assert!(latest.revision < clear.revision && clear.revision < next.revision);
+            status.deadline = Some(now + Duration::from_secs(3));
+            assert!(!status.tick(revision, now + Duration::from_secs(9), false));
+            assert_eq!(status.stage, Some(Stage::Result));
+        }
+
+        #[test]
+        fn hovering_over_the_notification_or_icon_extends_the_deadline() {
+            let now = Instant::now();
+            let mut status = Status {
+                ready: true,
+                ..Default::default()
+            };
+            status.update(Stage::Startup, now);
+            let revision = status.revision;
+            let deadline = now + Stage::Startup.timeout().unwrap();
+            status.deadline = Some(deadline);
+            assert!(status.tick(revision, deadline, true));
+            assert!(status.tick(revision, deadline + Duration::from_millis(319), false));
+            assert!(!status.tick(revision, deadline + Duration::from_millis(320), false));
+            assert!(status.stage.is_none());
         }
 
         #[test]
         fn active_stages_persist_and_outcomes_expire() {
-            for stage in [
-                Stage::Recording,
-                Stage::Transcribing,
-                Stage::Enhancing,
-                Stage::Pasting,
-            ] {
-                assert!(stage.timeout().is_none());
+            for stage in [Stage::Recording, Stage::Transcribing, Stage::Enhancing] {
+                assert_eq!(stage.timeout(), None);
             }
-            for stage in [
-                Stage::Startup,
-                Stage::PasteSent,
-                Stage::Result,
-                Stage::Clipboard,
-                Stage::Cancelled,
-                Stage::Error {
-                    title: "No speech detected",
-                    hint: "Check microphone",
-                },
+            for (stage, sec) in [
+                (Stage::Startup, 3),
+                (Stage::Done, 2),
+                (Stage::Cancelled, 2),
+                (Stage::Result, 4),
+                (Stage::Clipboard, 4),
+                (
+                    Stage::Error {
+                        title: "No speech",
+                        hint: "Check microphone",
+                    },
+                    5,
+                ),
             ] {
-                assert!(stage.timeout().is_some());
+                assert_eq!(stage.timeout(), Some(Duration::from_secs(sec)));
             }
-        }
-
-        #[test]
-        fn positions_above_taskbar_on_secondary_display() {
-            assert_eq!(
-                placement(-1920, -180, 1920, 1040, 1.5),
-                (-1212, 719, 504, 123)
-            );
         }
     }
 }

@@ -33,6 +33,12 @@ pub struct AppConfig {
     /// Режим записи
     pub recording_mode: RecordingMode,
 
+    /// Язык меню и тема не влияют на язык распознавания.
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+
     /// Язык распознавания: "auto", "ru", "en"
     pub language: String,
 
@@ -85,12 +91,30 @@ pub struct AppConfig {
     pub debug_save_audio: bool,
 }
 
+fn default_ui_language() -> String {
+    "en".into()
+}
+
+fn default_theme() -> String {
+    "dark".into()
+}
+
+fn valid_language(value: &str) -> bool {
+    matches!(value, "en" | "ru")
+}
+
+fn valid_theme(value: &str) -> bool {
+    matches!(value, "dark" | "light")
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             config_version: CONFIG_VERSION,
             hotkey: "Ctrl+Shift+S".to_string(),
             recording_mode: RecordingMode::default(),
+            ui_language: default_ui_language(),
+            theme: default_theme(),
             language: "auto".to_string(),
             stt_model: "gpt-transcribe".to_string(),
             enhance_model: "gpt-6-luna".to_string(),
@@ -126,8 +150,17 @@ fn non_empty(value: &str) -> bool {
 }
 
 impl AppConfig {
+    pub(crate) fn validate_appearance(&self) -> Result<(), String> {
+        if valid_language(&self.ui_language) && valid_theme(&self.theme) {
+            Ok(())
+        } else {
+            Err("Unsupported interface language or theme.".into())
+        }
+    }
+
     /// Проверяет весь набор до смены хоткея и до записи на диск.
     pub(crate) fn validate(&self) -> Result<Shortcut, String> {
+        self.validate_appearance()?;
         if self.config_version != CONFIG_VERSION {
             return Err("Unsupported config_version. Only version 1 is supported.".into());
         }
@@ -176,6 +209,18 @@ impl AppConfig {
             config_version: read!(config_version),
             hotkey: read!(hotkey, |v: &String| crate::hotkey::parse_hotkey(v).is_ok()),
             recording_mode: read!(recording_mode),
+            // Установки до 0.2.0 тоже используют схему v1. Отсутствие этих
+            // полей не повод переписывать файл или сообщать о повреждении.
+            ui_language: if fields.contains_key("ui_language") {
+                read!(ui_language, |v: &String| valid_language(v))
+            } else {
+                defaults.ui_language
+            },
+            theme: if fields.contains_key("theme") {
+                read!(theme, |v: &String| valid_theme(v))
+            } else {
+                defaults.theme
+            },
             language: read!(language, |value: &String| non_empty(value)),
             stt_model: read!(stt_model, |value: &String| non_empty(value)),
             enhance_model: read!(enhance_model, |value: &String| non_empty(value)),

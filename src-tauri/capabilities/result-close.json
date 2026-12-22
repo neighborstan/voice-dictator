@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "result-close",
-  "description": "Allow the dictation result window to close on demand or after a countdown.",
+  "description": "Allow moving and closing the manual copying window on demand.",
   "windows": ["result"],
-  "permissions": ["core:window:allow-close"]
+  "permissions": ["core:default", "core:window:allow-start-dragging", "core:window:allow-close"]
 }

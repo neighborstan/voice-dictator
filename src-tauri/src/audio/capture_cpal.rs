@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,6 +23,8 @@ pub(super) enum Input {
 pub(crate) struct CaptureControl {
     sender: SyncSender<Input>,
     failed: Arc<AtomicBool>,
+    // Уровень вычисляется потребителем вне аудиоколбэка. Никаких отсчётов для UI.
+    level: Arc<AtomicU32>,
 }
 
 impl CaptureControl {
@@ -36,6 +38,7 @@ impl CaptureControl {
         let control = Self {
             sender,
             failed: Arc::new(AtomicBool::new(false)),
+            level: Arc::new(AtomicU32::new(0)),
         };
         (control, receiver)
     }
@@ -43,6 +46,22 @@ impl CaptureControl {
     /// Отдаёт команду после уже записанных отсчётов, не блокируя UI.
     pub(crate) fn stop(&self) {
         self.send(Input::Stop);
+    }
+
+    pub(crate) fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn observe(&self, samples: &[f32]) {
+        // Среднеквадратичный уровень в диапазоне от –60 до 0 дБFS.
+        // Последнее значение заменяет предыдущее независимо от частоты опроса окна.
+        let power = samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32;
+        let level = if power.is_finite() && power > 0.0 {
+            (1.0 + power.log10() / 6.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.level.store(level.to_bits(), Ordering::Relaxed);
     }
 
     pub(super) fn send(&self, input: Input) {

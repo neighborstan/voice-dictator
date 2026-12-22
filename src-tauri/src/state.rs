@@ -44,7 +44,7 @@ pub enum AppEvent {
     EnhancementDone,
     /// Вставка текста завершена
     PasteDone,
-    /// Отмена из tray-меню
+    /// Явная отмена из окна, меню или во время обработки по сочетанию
     Cancel,
     /// Ошибка в любом модуле
     Failed(String),
@@ -65,6 +65,7 @@ pub fn transition(state: AppState, event: &AppEvent, mode: &RecordingMode) -> Ap
     let new_state = match (state, event) {
         (AppState::Idle, AppEvent::StartRecording) => AppState::Recording,
         (AppState::Recording, AppEvent::StopRecording) => AppState::Transcribing,
+        (AppState::Recording, AppEvent::Cancel) => AppState::Idle,
 
         // Toggle: начать запись
         (AppState::Idle, AppEvent::HotkeyPressed) if *mode == RecordingMode::Toggle => {
@@ -431,6 +432,24 @@ mod tests {
     }
 
     // --- Cancel ---
+
+    #[test]
+    fn recording_cancel_should_discard_audio_and_ignore_the_late_release() {
+        for mode in [RecordingMode::Toggle, RecordingMode::PushToTalk] {
+            let shared = SharedAppState::new(mode);
+            assert_eq!(press_hotkey(&shared), AppState::Recording);
+            assert_eq!(shared.dispatch(&AppEvent::Cancel), AppState::Idle);
+            assert_eq!(shared.hotkey_event(true), None);
+            assert_eq!(
+                shared.dispatch(&AppEvent::StartRecording),
+                AppState::Recording
+            );
+            assert_eq!(shared.hotkey_event(false), None);
+            assert_eq!(shared.current_state(), AppState::Recording);
+            assert_eq!(shared.dispatch(&AppEvent::Cancel), AppState::Idle);
+            assert_eq!(shared.dispatch(&AppEvent::StopRecording), AppState::Idle);
+        }
+    }
 
     #[test]
     fn transcribing_should_cancel_on_hotkey_press() {

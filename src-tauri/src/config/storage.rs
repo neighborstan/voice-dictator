@@ -196,6 +196,58 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn upgrade_from_013_keeps_speech_settings_and_does_not_rewrite_the_file() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join(CONFIG_FILE_NAME);
+        let previous = AppConfig {
+            language: "pt-BR".into(),
+            hotkey: "Alt+H".into(),
+            stt_model: "custom-stt".into(),
+            enhance_model: "custom-edit".into(),
+            ..AppConfig::default()
+        };
+        let mut v1 = json!(previous);
+        let fields = v1.as_object_mut().unwrap();
+        fields.remove("theme");
+        fields.remove("ui_language");
+        fields.insert("extension_field".into(), json!(true));
+        let data = serde_json::to_string(&v1).unwrap();
+        fs::write(&path, &data).unwrap();
+        let loaded = load_config_from(temp.path()).unwrap();
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.config, previous);
+        assert_eq!(loaded.config.theme, "dark");
+        assert_eq!(loaded.config.ui_language, "en");
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        let mut configured = loaded.config;
+        configured.ui_language = "ru".into();
+        configured.theme = "light".into();
+        save_config_to(temp.path(), &configured).unwrap();
+        assert_eq!(load_config_from(temp.path()).unwrap().config, configured);
+        let mut saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let fields = saved.as_object_mut().unwrap();
+        fields.remove("theme");
+        fields.remove("ui_language");
+        assert_eq!(saved, v1);
+    }
+
+    #[test]
+    fn bad_theme_is_repaired_independently_of_language() {
+        let temp = TempDir::new().unwrap();
+        let mut config = json!(AppConfig::default());
+        config["theme"] = json!("invalid");
+        config["ui_language"] = json!("ru");
+        write_json(temp.path(), &config).unwrap();
+        let loaded = load_config_from(temp.path()).unwrap();
+        assert_eq!(loaded.config.theme, "dark");
+        assert_eq!(loaded.config.ui_language, "ru");
+        assert_eq!(
+            loaded.warning.as_deref(),
+            Some("Restored defaults for theme.")
+        );
+    }
+
+    #[test]
     fn load_should_create_default_when_file_missing() {
         // Given
         let tmp = TempDir::new().unwrap();

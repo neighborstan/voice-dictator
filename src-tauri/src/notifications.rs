@@ -1,15 +1,20 @@
+mod wording;
+#[cfg(windows)]
+pub(crate) use wording::localized_stage;
+
 use std::sync::atomic::Ordering;
 
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::api::ApiError;
+use crate::config::settings::Settings;
 use crate::indicator::{self, Stage};
 use crate::pipeline::PipelineState;
 use crate::state::AppState;
 use crate::stt::SttError;
 
-const TITLE: &str = "VoiceDictator";
-const ERROR_TITLE: &str = "VoiceDictator - Error";
+const TITLE: &str = "Voice Dictator";
+const ERROR_TITLE: &str = "Voice Dictator - Error";
 
 /// В интерфейс передаём только категорию и безопасную причину, без текста
 /// текущей диктовки и произвольных полей ответа API.
@@ -18,6 +23,8 @@ pub(crate) struct DictationIssue {
     pub title: &'static str,
     pub detail: String,
     action: Option<ApiAction>,
+    #[serde(skip)]
+    cause: Option<ApiError>,
     #[serde(skip)]
     hint: &'static str,
     #[serde(skip)]
@@ -39,6 +46,7 @@ impl DictationIssue {
             title,
             detail: detail.into(),
             action: None,
+            cause: None,
             hint: "See the tray for details",
             rejected_key: false,
         }
@@ -60,6 +68,7 @@ impl DictationIssue {
             title,
             detail: error.to_string(),
             action,
+            cause: Some(error),
             hint: match error {
                 ApiError::AuthFailed | ApiError::InvalidKey => "API key rejected",
                 ApiError::CreditBalanceExhausted => "API credits exhausted",
@@ -122,21 +131,39 @@ impl DictationIssue {
         }
     }
 
+    fn indicator_stage(&self) -> Stage {
+        match self.cause {
+            Some(ApiError::Network) => Stage::Error {
+                title: "No connection",
+                hint: "Check your network",
+            },
+            Some(ApiError::AuthFailed | ApiError::InvalidKey) => Stage::Error {
+                title: "API key rejected",
+                hint: "Replace your OpenAI key",
+            },
+            _ => Stage::Error {
+                title: self.title,
+                hint: self.hint,
+            },
+        }
+    }
+
     pub(crate) fn message(&self) -> String {
         format!("{}: {}", self.title, self.detail)
     }
 }
 
 #[cfg(target_os = "macos")]
-const MANUAL_PASTE: &str = "Text is on the clipboard. Press Cmd+V to paste.";
+const MANUAL_PASTE: &str = "Paste with Cmd+V";
 #[cfg(not(target_os = "macos"))]
-const MANUAL_PASTE: &str = "Text is on the clipboard. Press Ctrl+V to paste.";
+const MANUAL_PASTE: &str = "Paste with Ctrl+V";
 
 /// Итог диктовки без текста записи или данных системного буфера.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeliveryOutcome {
     PasteSent,
     ClipboardOnly,
+    ReviewShown,
     ResultShown,
     ResultFailed,
     Cancelled,
@@ -150,7 +177,7 @@ fn progress_stage(old: AppState, new: AppState, enhance: bool) -> Option<Stage> 
         (AppState::Idle, AppState::Recording) => Some(Stage::Recording),
         (AppState::Recording, AppState::Transcribing) => Some(Stage::Transcribing),
         (AppState::Transcribing, AppState::Enhancing) if enhance => Some(Stage::Enhancing),
-        (AppState::Enhancing, AppState::Pasting) => Some(Stage::Pasting),
+
         _ => None,
     }
 }
@@ -167,37 +194,54 @@ pub fn notify_state_change<R: Runtime>(app: &AppHandle<R>, old: AppState, new: A
         }
     }
     if let Some(body) = state_message(old, new, enabled) {
-        send_notification(app, TITLE, body);
+        send_notification(
+            app,
+            TITLE,
+            if russian(app) {
+                "Запись началась"
+            } else {
+                body
+            },
+        );
     }
 }
 
 pub(crate) fn notify_issue<R: Runtime>(app: &AppHandle<R>, issue: &DictationIssue) {
-    if !indicator::show(
-        app,
-        Stage::Error {
-            title: issue.title,
-            hint: issue.hint,
-        },
-    ) {
-        notify_error(app, &issue.message());
+    if !indicator::show(app, issue.indicator_stage()) {
+        let ru = russian(app);
+        send_notification(app, error_title(ru), &issue.localized(ru).message());
     }
 }
 
 /// Сообщает об ошибке независимо от настройки обычных уведомлений.
 pub fn notify_error<R: Runtime>(app: &AppHandle<R>, message: &str) {
-    send_notification(app, ERROR_TITLE, message);
+    let ru = russian(app);
+    let text = if ru {
+        match message {
+            "Could not open settings" => "Не удалось открыть настройки",
+            _ => "Добавьте ключ в разделе OpenAI",
+        }
+    } else {
+        message
+    };
+    send_notification(app, error_title(ru), text);
 }
 
 pub(crate) fn notify_address_restored<R: Runtime>(app: &AppHandle<R>) {
     send_notification(
         app,
         TITLE,
-        "The configured API address was not allowed. Restored https://api.openai.com.",
+        if russian(app) {
+            "Восстановлен адрес https://api.openai.com"
+        } else {
+            "API address restored to https://api.openai.com"
+        },
     );
 }
 
 pub(crate) fn notify_settings_warning<R: Runtime>(app: &AppHandle<R>, message: &str) {
-    send_notification(app, TITLE, message);
+    let message = wording::settings_warning(message, russian(app));
+    send_notification(app, TITLE, &message);
 }
 
 /// Отказ доставки важнее предупреждения о правке. Отмена не публикует
@@ -222,8 +266,9 @@ pub(crate) fn notify_delivery<R: Runtime>(
     outcome: DeliveryOutcome,
     issue: Option<&DictationIssue>,
 ) {
+    let ru = russian(app);
     if let Some((title, body)) =
-        delivery_fallback(outcome, notifications_enabled(app), issue, |stage| {
+        delivery_fallback(outcome, notifications_enabled(app), issue, ru, |stage| {
             indicator::show(app, stage)
         })
     {
@@ -235,9 +280,10 @@ fn delivery_fallback(
     outcome: DeliveryOutcome,
     enabled: bool,
     issue: Option<&DictationIssue>,
+    ru: bool,
     show: impl FnOnce(Stage) -> bool,
 ) -> Option<(&'static str, String)> {
-    let message = result_message(outcome, enabled, issue)?;
+    let message = result_message(outcome, enabled, issue, ru)?;
     let unedited = |stage, hint| match issue {
         Some(warning) => Stage::Error {
             title: warning.hint,
@@ -246,11 +292,11 @@ fn delivery_fallback(
         None => stage,
     };
     let stage = match outcome {
-        DeliveryOutcome::PasteSent => unedited(Stage::PasteSent, "Unedited · Paste command sent"),
-        DeliveryOutcome::ClipboardOnly => {
-            unedited(Stage::Clipboard, "Unedited · Press Ctrl+V to paste")
+        DeliveryOutcome::PasteSent | DeliveryOutcome::ReviewShown => {
+            unedited(Stage::Done, "Original text ready")
         }
-        DeliveryOutcome::ResultShown => unedited(Stage::Result, "Unedited · Copy from Result"),
+        DeliveryOutcome::ClipboardOnly => unedited(Stage::Clipboard, "Original · Press Ctrl+V"),
+        DeliveryOutcome::ResultShown => unedited(Stage::Result, "Original · Copy from result"),
         DeliveryOutcome::Cancelled => Stage::Cancelled,
         DeliveryOutcome::ResultFailed => Stage::Error {
             title: "Could not open Result",
@@ -268,23 +314,47 @@ fn delivery_fallback(
     (!show(stage)).then_some(message)
 }
 
+fn russian<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.state::<Settings>().current().ui_language == "ru"
+}
+
+fn error_title(ru: bool) -> &'static str {
+    if ru {
+        "Voice Dictator · Ошибка"
+    } else {
+        ERROR_TITLE
+    }
+}
+
 fn result_message(
     outcome: DeliveryOutcome,
     show: bool,
     issue: Option<&DictationIssue>,
+    ru: bool,
 ) -> Option<(&'static str, String)> {
     let (title, body) = delivery_message(outcome, show || issue.is_some())?;
-    if let Some(issue) = issue.filter(|_| {
+    let title = if title == ERROR_TITLE {
+        error_title(ru)
+    } else {
+        title
+    };
+    let body = if ru { wording::delivery(outcome) } else { body };
+    if let Some(warning) = issue.filter(|_| {
         matches!(
             outcome,
             DeliveryOutcome::PasteSent
+                | DeliveryOutcome::ReviewShown
                 | DeliveryOutcome::ResultShown
                 | DeliveryOutcome::ClipboardOnly
         )
     }) {
         return Some((
-            "VoiceDictator - Original transcript",
-            format!("{} {}", issue.message(), body),
+            if ru {
+                "Voice Dictator · Оригинал"
+            } else {
+                "Voice Dictator · Original"
+            },
+            format!("{} · {body}", warning.localized(ru).message()),
         ));
     }
     Some((title, body.to_owned()))
@@ -303,21 +373,17 @@ fn state_message(old: AppState, new: AppState, show: bool) -> Option<&'static st
 
 fn delivery_message(outcome: DeliveryOutcome, show: bool) -> Option<(&'static str, &'static str)> {
     match outcome {
-        DeliveryOutcome::PasteSent => show.then_some((TITLE, "Paste command sent")),
-        DeliveryOutcome::ClipboardOnly => Some((TITLE, MANUAL_PASTE)),
-        DeliveryOutcome::ResultShown => {
-            show.then_some((TITLE, "Copy your text from the Result window."))
+        DeliveryOutcome::PasteSent | DeliveryOutcome::ReviewShown => {
+            show.then_some((TITLE, "Done"))
         }
-        DeliveryOutcome::ResultFailed => Some((ERROR_TITLE, "Could not show the Result window.")),
-        DeliveryOutcome::Cancelled => show.then_some((TITLE, "Processing cancelled")),
-        DeliveryOutcome::RestoreFailed => Some((
-            ERROR_TITLE,
-            "Could not restore the previous clipboard contents.",
-        )),
-        DeliveryOutcome::RestoreAndResultFailed => Some((
-            ERROR_TITLE,
-            "Could not restore the clipboard or show the Result window.",
-        )),
+        DeliveryOutcome::ClipboardOnly => Some((TITLE, MANUAL_PASTE)),
+        DeliveryOutcome::ResultShown => Some((TITLE, "Copy from the result window")),
+        DeliveryOutcome::ResultFailed => Some((ERROR_TITLE, "Could not show the result")),
+        DeliveryOutcome::Cancelled => show.then_some((TITLE, "Cancelled")),
+        DeliveryOutcome::RestoreFailed => Some((ERROR_TITLE, "Check your clipboard")),
+        DeliveryOutcome::RestoreAndResultFailed => {
+            Some((ERROR_TITLE, "Could not restore clipboard or show result"))
+        }
     }
 }
 
@@ -408,19 +474,19 @@ mod tests {
     fn enhancement_warning_should_include_the_actual_delivery_in_one_message() {
         for (outcome, instruction) in [
             (DeliveryOutcome::ClipboardOnly, MANUAL_PASTE),
-            (DeliveryOutcome::PasteSent, "Paste command sent"),
-            (
-                DeliveryOutcome::ResultShown,
-                "Copy your text from the Result window.",
-            ),
+            (DeliveryOutcome::PasteSent, "Done"),
+            (DeliveryOutcome::ResultShown, "Copy from the result window"),
         ] {
             let issue = delivery_issue(outcome, Some(ApiError::CreditBalanceExhausted)).unwrap();
             assert_eq!(issue.title, "Text enhancement failed");
             assert_eq!(serde_json::to_value(&issue).unwrap()["action"], "billing");
             for show in [false, true] {
-                let (title, body) = result_message(outcome, show, Some(&issue)).unwrap();
-                assert_eq!(title, "VoiceDictator - Original transcript");
-                assert_eq!(body, format!("{} {instruction}", issue.message()));
+                let (title, body) = result_message(outcome, show, Some(&issue), false).unwrap();
+                assert_eq!(title, "Voice Dictator · Original");
+                assert_eq!(
+                    body,
+                    format!("{} · {instruction}", issue.localized(false).message())
+                );
             }
         }
     }
@@ -431,10 +497,13 @@ mod tests {
         let cancelled = DeliveryOutcome::Cancelled;
         let issue = delivery_issue(cancelled, warning);
         assert_eq!(issue, None);
-        assert_eq!(result_message(cancelled, false, issue.as_ref()), None);
         assert_eq!(
-            result_message(cancelled, true, issue.as_ref()),
-            Some((TITLE, "Processing cancelled".to_owned()))
+            result_message(cancelled, false, issue.as_ref(), false),
+            None
+        );
+        assert_eq!(
+            result_message(cancelled, true, issue.as_ref(), false),
+            Some((TITLE, "Cancelled".to_owned()))
         );
 
         for outcome in [
@@ -449,7 +518,7 @@ mod tests {
             assert_eq!(issue.detail, expected);
             for show in [false, true] {
                 assert_eq!(
-                    result_message(outcome, show, Some(&issue)),
+                    result_message(outcome, show, Some(&issue), false),
                     Some((ERROR_TITLE, expected.to_owned()))
                 );
             }
@@ -459,7 +528,7 @@ mod tests {
     #[test]
     fn indicator_replaces_native_delivery_messages_even_with_a_warning() {
         let sent = DeliveryOutcome::PasteSent;
-        assert!(delivery_fallback(sent, false, None, |_| panic!("disabled")).is_none());
+        assert!(delivery_fallback(sent, false, None, false, |_| panic!("disabled")).is_none());
         for outcome in [
             sent,
             DeliveryOutcome::ResultShown,
@@ -469,7 +538,7 @@ mod tests {
             for warning in [None, Some(ApiError::Network)] {
                 let issue = delivery_issue(outcome, warning);
                 let mut shown = None;
-                let fallback = delivery_fallback(outcome, true, issue.as_ref(), |stage| {
+                let fallback = delivery_fallback(outcome, true, issue.as_ref(), false, |stage| {
                     shown = Some(stage);
                     true
                 });
@@ -480,13 +549,13 @@ mod tests {
                         shown,
                         Some(Stage::Error {
                             title: "Network error",
-                            hint: "Unedited · Paste command sent"
+                            hint: "Original text ready"
                         })
                     );
                 }
                 assert_eq!(
-                    delivery_fallback(outcome, true, issue.as_ref(), |_| false),
-                    result_message(outcome, true, issue.as_ref())
+                    delivery_fallback(outcome, true, issue.as_ref(), false, |_| false),
+                    result_message(outcome, true, issue.as_ref(), false)
                 );
             }
         }
@@ -508,10 +577,7 @@ mod tests {
             progress_stage(Transcribing, Enhancing, true),
             Some(Stage::Enhancing)
         );
-        assert_eq!(
-            progress_stage(Enhancing, Pasting, false),
-            Some(Stage::Pasting)
-        );
+        assert_eq!(progress_stage(Enhancing, Pasting, false), None);
         for old in [Transcribing, Enhancing, Pasting, Error] {
             assert_eq!(progress_stage(old, Idle, true), None);
         }
@@ -546,24 +612,20 @@ mod tests {
     #[test]
     fn delivery_should_report_the_actual_outcome_when_enabled() {
         let cases = [
-            (DeliveryOutcome::PasteSent, TITLE, "Paste command sent"),
-            (
-                DeliveryOutcome::ResultShown,
-                TITLE,
-                "Copy your text from the Result window.",
-            ),
-            (DeliveryOutcome::Cancelled, TITLE, "Processing cancelled"),
+            (DeliveryOutcome::PasteSent, TITLE, "Done"),
+            (DeliveryOutcome::ReviewShown, TITLE, "Done"),
+            (DeliveryOutcome::Cancelled, TITLE, "Cancelled"),
         ];
         for (outcome, title, body) in cases {
             let issue = delivery_issue(outcome, None);
             assert_eq!(issue, None);
             assert_eq!(
-                result_message(outcome, true, issue.as_ref()),
+                result_message(outcome, true, issue.as_ref(), false),
                 Some((title, body.to_owned())),
                 "{outcome:?}"
             );
             assert_eq!(
-                result_message(outcome, false, issue.as_ref()),
+                result_message(outcome, false, issue.as_ref(), false),
                 None,
                 "{outcome:?}"
             );
@@ -573,26 +635,31 @@ mod tests {
     #[test]
     fn delivery_should_always_report_manual_paste_and_failures() {
         let manual_paste = if cfg!(target_os = "macos") {
-            "Text is on the clipboard. Press Cmd+V to paste."
+            "Paste with Cmd+V"
         } else {
-            "Text is on the clipboard. Press Ctrl+V to paste."
+            "Paste with Ctrl+V"
         };
         let cases = [
             (DeliveryOutcome::ClipboardOnly, TITLE, manual_paste),
             (
+                DeliveryOutcome::ResultShown,
+                TITLE,
+                "Copy from the result window",
+            ),
+            (
                 DeliveryOutcome::ResultFailed,
                 ERROR_TITLE,
-                "Could not show the Result window.",
+                "Could not show the result",
             ),
             (
                 DeliveryOutcome::RestoreFailed,
                 ERROR_TITLE,
-                "Could not restore the previous clipboard contents.",
+                "Check your clipboard",
             ),
             (
                 DeliveryOutcome::RestoreAndResultFailed,
                 ERROR_TITLE,
-                "Could not restore the clipboard or show the Result window.",
+                "Could not restore clipboard or show result",
             ),
         ];
         for (outcome, title, body) in cases {

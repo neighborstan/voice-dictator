@@ -49,6 +49,31 @@ fn key(config: &AppConfig) -> Shortcut {
     parse_hotkey(&config.hotkey).unwrap()
 }
 
+#[test]
+fn appearance_is_independent_of_shortcut_registration_and_drafts() {
+    let before = custom();
+    let settings = Settings::new(before.clone());
+    assert!(settings
+        .set_appearance("de".into(), "dark".into(), |_| unreachable!())
+        .is_err());
+    assert!(settings
+        .set_appearance("ru".into(), "light".into(), |_| Err("read only".into()))
+        .is_err());
+    assert_eq!(settings.current(), before);
+    let after = settings
+        .set_appearance("en".into(), "light".into(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(after.language, "ru");
+    assert_eq!(
+        after,
+        AppConfig {
+            theme: "light".into(),
+            ..before
+        }
+    );
+    assert_eq!(settings.current(), after);
+}
+
 struct Fixture {
     settings: Settings,
     keyboard: Keyboard,

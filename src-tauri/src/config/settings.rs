@@ -59,6 +59,23 @@ impl Settings {
         self.lock().config.clone()
     }
 
+    /// Не регистрирует сочетание повторно (в том числе при конфликте на старте)
+    /// и не сохраняет открытые в окне черновики параметров диктовки.
+    pub(crate) fn set_appearance(
+        &self,
+        language: String,
+        theme: String,
+        persist: impl FnOnce(&AppConfig) -> Result<(), String>,
+    ) -> Result<AppConfig, String> {
+        let mut next = self.current();
+        next.ui_language = language;
+        next.theme = theme;
+        next.validate_appearance()?;
+        persist(&next)?;
+        self.lock().config.clone_from(&next);
+        Ok(next)
+    }
+
     pub(crate) fn register_initial(&self, registry: &impl Registrar) -> Result<(), String> {
         let shortcut = parse_hotkey(&self.current().hotkey)?;
         registry.register(shortcut)?;

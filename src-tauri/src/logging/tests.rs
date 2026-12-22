@@ -101,7 +101,7 @@ async fn trace_should_keep_status_and_metrics_but_exclude_secrets_from_both_outp
         .mount(&server)
         .await;
     assert!(matches!(process(&server).await,
-        ProcessingOutcome::Text { text, warning: Some(crate::api::ApiError::Http { status: 500 }) } if text == RAW));
+        ProcessingOutcome::Text { original, edited: None, warning: Some(crate::api::ApiError::Http { status: 500 }) } if original == RAW));
     server.verify().await;
     server.reset().await;
 
@@ -119,7 +119,7 @@ async fn trace_should_keep_status_and_metrics_but_exclude_secrets_from_both_outp
         .mount(&server)
         .await;
     assert!(
-        matches!(process(&server).await, ProcessingOutcome::Text { text, warning: None } if text == EDIT)
+        matches!(process(&server).await, ProcessingOutcome::Text { original, edited: Some(edited), warning: None } if original == RAW && edited == EDIT)
     );
 
     for output in [file.contents(), console.contents()] {

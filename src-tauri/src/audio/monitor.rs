@@ -67,6 +67,7 @@ fn collect<V: VoiceDetector>(
             Ok(Input::Stop) => break StopReason::Manual,
             Ok(Input::Samples(chunk)) => {
                 let count = chunk.len().min(sample_limit - samples.len());
+                control.observe(&chunk[..count]);
                 samples.extend_from_slice(&chunk[..count]);
                 if let Some(monitor) = &mut monitor {
                     if let Some(end) = monitor.advance(&samples, &format)? {
@@ -191,6 +192,36 @@ mod tests {
             Duration::from_secs(3),
             Some(SilenceDetector::new(Synthetic, 0.064)),
         )
+    }
+
+    #[test]
+    fn display_level_is_bounded_for_each_capture_and_never_exposes_samples() {
+        let (control, rx) = CaptureControl::channel();
+        let ui = control.clone();
+        assert_eq!(ui.level(), 0.0);
+        control.send(Input::Samples(vec![0.01; 32]));
+        control.stop();
+        let capture = collect::<Synthetic>(
+            &rx,
+            &control,
+            mono(),
+            Instant::now(),
+            Duration::from_secs(3),
+            None,
+        )
+        .unwrap();
+        assert_eq!(capture.samples, vec![0.01; 32]);
+        let quiet = ui.level();
+        assert!(quiet > 0.0 && quiet < 1.0);
+        control.observe(&[0.3, -0.3]);
+        assert!(ui.level() > quiet);
+        control.observe(&[1.2]);
+        assert_eq!(ui.level(), 1.0);
+        assert_eq!(CaptureControl::for_test().level(), 0.0);
+        for chunk in [&[0.0][..], &[f32::NAN], &[]] {
+            control.observe(chunk);
+            assert_eq!(ui.level(), 0.0);
+        }
     }
 
     #[test]

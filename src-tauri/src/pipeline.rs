@@ -1,10 +1,13 @@
-//! Pipeline orchestration: hotkey -> recording -> STT -> enhance -> paste.
+//! Запись и обработка диктовки с выдачей в исходное поле или в главное окно.
+
+mod result;
+pub(crate) use result::{ResultPayload, ResultText};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::api::ApiError;
 use crate::audio::capture_cpal::{AudioCapture, CaptureControl};
@@ -20,10 +23,32 @@ use crate::state::{AppEvent, AppState, SharedAppState};
 use crate::stt::{self, OpenAiSttClient};
 use crate::tray;
 
+/// Источник определяется до общей команды записи и не меняется при остановке.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Hotkey,
+    Tray,
+    Window,
+}
+
+enum Destination<T> {
+    Editor(T),
+    Review,
+}
+
+impl Origin {
+    fn destination<T>(self, capture: impl FnOnce() -> T) -> Destination<T> {
+        match self {
+            Self::Hotkey => Destination::Editor(capture()),
+            Self::Tray | Self::Window => Destination::Review,
+        }
+    }
+}
+
 /// Активность записи и обработки принадлежит одной диктовке.
 #[derive(Default)]
 pub struct PipelineState {
-    capture: Mutex<Option<Arc<CaptureControl>>>,
+    capture: Mutex<Recording>,
     processing: Mutex<Option<Processing>>,
     // Предупреждение не удерживает автомат в Error и не блокирует хоткей.
     last_issue: Mutex<Option<DictationIssue>>,
@@ -32,7 +57,38 @@ pub struct PipelineState {
 }
 
 #[derive(Default)]
+struct Recording {
+    id: u64,
+    control: Option<Arc<CaptureControl>>,
+    started: Option<Instant>,
+    duration_ms: u64,
+}
+
+impl Recording {
+    fn elapsed_ms(&self) -> u64 {
+        self.started
+            .map_or(self.duration_ms, |start| start.elapsed().as_millis() as u64)
+    }
+
+    fn freeze(&mut self) {
+        self.duration_ms = self.elapsed_ms();
+        self.started = None;
+    }
+
+    fn stop(&mut self) {
+        if self.started.is_some() {
+            self.freeze();
+            if let Some(recording) = &self.control {
+                recording.stop();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct Session {
+    id: u64,
+    elapsed_ms: u64,
     cancel: AtomicBool,
     delivery: paste::DeliveryGate,
     key_revision: u64,
@@ -47,6 +103,33 @@ struct Processing {
 impl PipelineState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn session_id(&self) -> u64 {
+        self.capture.lock().expect("capture mutex poisoned").id
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.capture
+            .lock()
+            .expect("capture mutex poisoned")
+            .elapsed_ms()
+    }
+
+    pub(crate) fn level(&self) -> f32 {
+        let recording = self.capture.lock().expect("capture mutex poisoned");
+        match (&recording.control, recording.started) {
+            (Some(control), Some(_)) => control.level(),
+            _ => 0.0,
+        }
+    }
+
+    pub(crate) fn can_cancel(&self, state: AppState) -> bool {
+        match state {
+            AppState::Recording | AppState::Transcribing | AppState::Enhancing => true,
+            AppState::Pasting => self.can_cancel_delivery(),
+            AppState::Idle | AppState::Error => false,
+        }
     }
 
     pub(crate) fn last_issue(&self) -> Option<DictationIssue> {
@@ -72,17 +155,28 @@ impl PipelineState {
             .store(config.show_notifications, Ordering::Relaxed);
         self.enhance_enabled
             .store(config.enhance_enabled, Ordering::Relaxed);
-        *self.capture.lock().expect("capture mutex poisoned") = Some(recording.clone());
+        let mut capture = self.capture.lock().expect("capture mutex poisoned");
+        *capture = Recording {
+            id: capture.id + 1,
+            control: Some(recording.clone()),
+            started: Some(Instant::now()),
+            duration_ms: 0,
+        };
         recording
     }
 
     // Запоздалое завершение не должно забрать микрофон новой диктовки.
     fn finish_capture(&self, recording: &Arc<CaptureControl>) -> bool {
-        self.capture
-            .lock()
-            .expect("capture mutex poisoned")
+        let mut capture = self.capture.lock().expect("capture mutex poisoned");
+        if capture
+            .control
             .take_if(|active| Arc::ptr_eq(active, recording))
-            .is_some()
+            .is_none()
+        {
+            return false;
+        }
+        capture.freeze();
+        true
     }
 
     fn is_current(&self, session: &Arc<Session>) -> bool {
@@ -133,8 +227,11 @@ impl PipelineState {
     }
 
     fn cancel(&self) {
-        if let Some(recording) = self.capture.lock().expect("capture mutex poisoned").take() {
-            recording.stop();
+        {
+            let mut capture = self.capture.lock().expect("capture mutex poisoned");
+            capture.stop();
+            // Даже если поток успел собрать данные до отмены, finish_capture их отбросит.
+            capture.control = None;
         }
         if let Some(processing) = self
             .processing
@@ -156,46 +253,9 @@ pub(crate) fn publish_issue<R: Runtime>(app: &AppHandle<R>, issue: Option<Dictat
     }
 }
 
-/// Текст для ручного копирования при недоступной или небезопасной вставке.
-#[derive(Clone, serde::Serialize)]
-pub(crate) struct ResultPayload {
-    text: String,
-    reason: &'static str,
-}
-
-#[derive(Default)]
-pub struct ResultText {
-    pub(crate) latest: Mutex<Option<ResultPayload>>,
-    // В Linux приложение обслуживает запросы вставки, пока жив владелец буфера.
-    #[cfg(target_os = "linux")]
-    clipboard: Mutex<Option<arboard::Clipboard>>,
-}
-
-impl ResultText {
-    fn replace(&self, text: String, reason: FallbackReason) {
-        *self.latest.lock().expect("result mutex poisoned") = Some(ResultPayload {
-            text,
-            reason: reason.message(),
-        });
-    }
-
-    pub fn copy(&self, text: String) -> Result<(), String> {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Failed to copy: {e}"))?;
-        #[cfg(target_os = "linux")]
-        {
-            *self.clipboard.lock().expect("clipboard mutex poisoned") = Some(clipboard);
-        }
-        Ok(())
-    }
-}
-
 /// Запускает наблюдение за одной записью и фиксирует настройки до её завершения.
-pub fn start_recording<R: Runtime>(app: &AppHandle<R>, config: AppConfig) {
-    let target = paste::Target::capture();
+pub(crate) fn start_recording<R: Runtime>(app: &AppHandle<R>, config: AppConfig, origin: Origin) {
+    let destination = origin.destination(paste::Target::capture);
     let (capture, control) = match AudioCapture::start() {
         Ok(pair) => pair,
         Err(e) => {
@@ -224,7 +284,7 @@ pub fn start_recording<R: Runtime>(app: &AppHandle<R>, config: AppConfig) {
                 return;
             }
             match captured {
-                Ok((Ok(data), config)) => finish_recording(&app, data, config, target),
+                Ok((Ok(data), config)) => finish_recording(&app, data, config, destination),
                 Ok((Err(crate::audio::AudioError::NoSpeech), _)) => {
                     handle_pipeline_error(&app, DictationIssue::no_speech());
                 }
@@ -264,17 +324,18 @@ pub fn start_recording<R: Runtime>(app: &AppHandle<R>, config: AppConfig) {
 /// Ручная остановка делит один путь завершения с автостопом и лимитом.
 pub fn stop_recording<R: Runtime>(app: &AppHandle<R>) {
     let pipeline = app.state::<PipelineState>();
-    let capture = pipeline.capture.lock().expect("capture mutex poisoned");
-    if let Some(recording) = capture.as_ref() {
-        recording.stop();
-    }
+    pipeline
+        .capture
+        .lock()
+        .expect("capture mutex poisoned")
+        .stop();
 }
 
 fn finish_recording<R: Runtime>(
     app: &AppHandle<R>,
     data: Captured,
     config: AppConfig,
-    target: paste::Target,
+    destination: Destination<paste::Target>,
 ) {
     tracing::info!(reason = ?data.reason, samples = data.samples.len(), "recording stopped");
     let shared = app.state::<SharedAppState>();
@@ -291,7 +352,7 @@ fn finish_recording<R: Runtime>(
     }
 
     let check = app.state::<KeyCheck>();
-    if check.status() == KeyStatus::Rejected {
+    if check.access_status() == KeyStatus::Rejected {
         handle_pipeline_error(app, DictationIssue::rejected_key());
         return;
     }
@@ -316,7 +377,10 @@ fn finish_recording<R: Runtime>(
         }
     };
 
+    let state = app.state::<PipelineState>();
     let session = Arc::new(Session {
+        id: state.session_id(),
+        elapsed_ms: state.elapsed_ms(),
         key_revision: check.revision(),
         ..Session::default()
     });
@@ -325,13 +389,10 @@ fn finish_recording<R: Runtime>(
         data,
         config,
         api_key,
-        target,
+        destination,
         Arc::clone(&session),
     ));
-    *app.state::<PipelineState>()
-        .processing
-        .lock()
-        .expect("processing mutex poisoned") = Some(Processing {
+    *state.processing.lock().expect("processing mutex poisoned") = Some(Processing {
         session,
         task,
         quit_requested: false,
@@ -350,7 +411,8 @@ pub fn cancel_pipeline<R: Runtime>(app: &AppHandle<R>) {
 pub(crate) enum ProcessingOutcome {
     /// Текст готов к вставке или показу в окне результата.
     Text {
-        text: String,
+        original: String,
+        edited: Option<String>,
         warning: Option<ApiError>,
     },
     /// Запись слишком короткая после обрезки тишины.
@@ -478,7 +540,7 @@ pub(crate) async fn process_audio(
     }
 
     // Шаг 5: Enhance (если включено)
-    let (text, warning) = if config.enhance_enabled {
+    let (edited, warning) = if config.enhance_enabled {
         let step = Instant::now();
         match enhance_text(config, api_key, &raw_text, language).await {
             Ok(enhanced) => {
@@ -488,16 +550,16 @@ pub(crate) async fn process_audio(
                     enhanced_chars = enhanced.chars().count(),
                     "enhance complete"
                 );
-                (enhanced, None)
+                ((enhanced != raw_text).then_some(enhanced), None)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "Enhance request failed, returning raw text");
-                (raw_text, Some(e))
+                (None, Some(e))
             }
         }
     } else {
         tracing::debug!("enhance disabled, using raw text");
-        (raw_text, None)
+        (None, None)
     };
 
     if is_cancelled() {
@@ -507,11 +569,15 @@ pub(crate) async fn process_audio(
 
     tracing::info!(
         total_ms = pipeline_start.elapsed().as_millis() as u64,
-        chars = text.chars().count(),
+        chars = edited.as_deref().unwrap_or(&raw_text).chars().count(),
         "pipeline processing completed"
     );
 
-    ProcessingOutcome::Text { text, warning }
+    ProcessingOutcome::Text {
+        original: raw_text,
+        edited,
+        warning,
+    }
 }
 
 // Все изменения состояния и уведомления проходят через ту же очередь, что и
@@ -540,7 +606,7 @@ async fn run_pipeline<R: Runtime>(
     data: Captured,
     config: AppConfig,
     api_key: String,
-    target: paste::Target,
+    destination: Destination<paste::Target>,
     session: Arc<Session>,
 ) {
     let started = Instant::now();
@@ -561,7 +627,12 @@ async fn run_pipeline<R: Runtime>(
     drop(api_key);
     let key_revision = session.key_revision;
 
-    if let ProcessingOutcome::Text { text, warning } = outcome {
+    if let ProcessingOutcome::Text {
+        original,
+        edited,
+        warning,
+    } = outcome
+    {
         // До подтверждения перехода в Pasting задачу можно прервать целиком.
         // После него за отмену и очистку отвечает сам исполнитель вставки.
         if post_if_current(&app, &session, |app| {
@@ -574,6 +645,7 @@ async fn run_pipeline<R: Runtime>(
         }
         let worker_app = app.clone();
         let worker_session = Arc::clone(&session);
+        let payload = ResultPayload::new(&session, config.language, original, edited, warning);
         let step = Instant::now();
         let delivery = tokio::task::spawn_blocking(move || {
             let committed = || {
@@ -582,16 +654,22 @@ async fn run_pipeline<R: Runtime>(
                 }));
             };
             let gate = &worker_session.delivery;
-            let status = paste::paste_text(&text, &target, gate, committed);
+            let status = deliver(
+                destination,
+                payload,
+                gate,
+                |text, target| paste::paste_text(text, target, gate, committed),
+                |payload| {
+                    committed();
+                    result::show(&worker_app, payload)
+                },
+            );
             tracing::info!(
                 ms = step.elapsed().as_millis() as u64,
                 ?status,
-                "paste complete"
+                "delivery complete"
             );
-            delivery_outcome(status, gate, |reason| {
-                committed();
-                show_result_window(&worker_app, text, reason)
-            })
+            status
         })
         .await
         .unwrap_or(DeliveryOutcome::ResultFailed);
@@ -646,6 +724,38 @@ async fn run_pipeline<R: Runtime>(
         total_ms = started.elapsed().as_millis() as u64,
         "pipeline completed"
     );
+}
+
+/// Для ручного просмотра не нужны ни исходное поле, ни доступ к буферу.
+/// Отмена допустима вплоть до первой команды ввода или показа результата.
+fn deliver<T>(
+    destination: Destination<T>,
+    mut payload: ResultPayload,
+    gate: &paste::DeliveryGate,
+    paste: impl FnOnce(&str, &T) -> PasteStatus,
+    show: impl FnOnce(ResultPayload) -> bool,
+) -> DeliveryOutcome {
+    if gate.cancelled() {
+        return DeliveryOutcome::Cancelled;
+    }
+    match destination {
+        Destination::Review => {
+            if !gate.commit() {
+                DeliveryOutcome::Cancelled
+            } else if show(payload) {
+                DeliveryOutcome::ReviewShown
+            } else {
+                DeliveryOutcome::ResultFailed
+            }
+        }
+        Destination::Editor(target) => {
+            let status = paste(payload.preferred(), &target);
+            delivery_outcome(status, gate, |reason| {
+                payload.reason = Some(reason);
+                show(payload)
+            })
+        }
+    }
 }
 
 fn delivery_outcome(
@@ -724,41 +834,6 @@ fn abort_pipeline<R: Runtime>(app: &AppHandle<R>) {
     if old != new {
         tray::update_tray(app, new);
     }
-}
-
-/// Открывает или обновляет Result на рабочем потоке. Успех требует
-/// и показа окна, и передачи ему события с новым результатом.
-fn show_result_window<R: Runtime>(
-    app: &AppHandle<R>,
-    text: String,
-    reason: FallbackReason,
-) -> bool {
-    let result = app.state::<ResultText>();
-    result.replace(text, reason);
-    let shown = if let Some(window) = app.get_webview_window("result") {
-        app.emit_to("result", "result-text-updated", ())
-            .and_then(|_| window.unminimize())
-            .and_then(|_| window.show())
-            .map(|_| {
-                if let Err(e) = window.set_focus() {
-                    tracing::warn!(error = %e, "result window focus declined");
-                }
-            })
-    } else {
-        WebviewWindowBuilder::new(app, "result", WebviewUrl::App("/result".into()))
-            .title("VoiceDictator - Result")
-            .inner_size(420.0, 340.0)
-            .always_on_top(true)
-            .center()
-            .resizable(true)
-            .build()
-            .map(|_| ())
-    };
-    if let Err(error) = shown {
-        tracing::error!(%error, "result window unavailable");
-        return false;
-    }
-    true
 }
 
 #[cfg(test)]
@@ -933,18 +1008,157 @@ mod tests {
     }
 
     #[test]
-    fn result_text_and_reason_are_replaced_together() {
-        let result = ResultText::default();
-        assert!(result.latest.lock().unwrap().is_none());
-        for (text, reason) in [
-            ("First", FallbackReason::FocusChanged),
-            ("Second", FallbackReason::ClipboardFormat),
-        ] {
-            result.replace(text.to_owned(), reason);
-            let payload = result.latest.lock().unwrap().clone().unwrap();
-            assert_eq!(payload.text, text);
-            assert_eq!(payload.reason, reason.message());
+    fn elapsed_time_and_cancellation_are_bound_to_the_recording() {
+        let state = PipelineState::new();
+        let config = AppConfig::default();
+        assert_eq!(state.session_id(), 0);
+        assert_eq!(state.elapsed_ms(), 0);
+        assert!(!state.can_cancel(AppState::Idle));
+        let first = state.begin_capture(CaptureControl::for_test(), &config);
+        let first_id = state.session_id();
+        assert!(state.can_cancel(AppState::Recording));
+        {
+            let mut active = state.capture.lock().unwrap();
+            active.started = Some(Instant::now() - std::time::Duration::from_secs(8));
+            active.stop();
         }
+        let duration = state.elapsed_ms();
+        assert!(duration >= 8000);
+        assert_eq!(state.level(), 0.0);
+        assert!(state.finish_capture(&first));
+        assert_eq!(state.elapsed_ms(), duration);
+        assert_eq!(state.session_id(), first_id);
+        assert!(state.can_cancel(AppState::Transcribing));
+        assert!(!state.can_cancel(AppState::Pasting));
+
+        let active = state.begin_capture(CaptureControl::for_test(), &config);
+        assert_ne!(state.session_id(), first_id);
+        assert!(!state.finish_capture(&first));
+        state.cancel();
+        assert!(!state.finish_capture(&active));
+        assert_eq!(state.level(), 0.0);
+    }
+
+    fn result_for_delivery() -> ResultPayload {
+        ResultPayload::new(
+            &Session::default(),
+            "auto".into(),
+            "original".into(),
+            Some("Edited.".into()),
+            None,
+        )
+    }
+
+    #[test]
+    fn window_and_tray_review_never_capture_a_target_or_access_paste() {
+        use crate::config::schema::RecordingMode;
+        for origin in [Origin::Tray, Origin::Window] {
+            for mode in [RecordingMode::Toggle, RecordingMode::PushToTalk] {
+                let shared = SharedAppState::new(mode);
+                assert_eq!(
+                    shared.dispatch(&AppEvent::StartRecording),
+                    AppState::Recording
+                );
+                let destination = origin.destination::<()>(|| panic!("external target requested"));
+                assert_eq!(
+                    shared.dispatch(&AppEvent::StopRecording),
+                    AppState::Transcribing
+                );
+                shared.dispatch(&AppEvent::TranscriptionDone);
+                shared.dispatch(&AppEvent::EnhancementDone);
+                let gate = paste::DeliveryGate::default();
+                let outcome = deliver(
+                    destination,
+                    result_for_delivery(),
+                    &gate,
+                    |_, _| panic!("paste requested"),
+                    |payload| {
+                        assert_eq!(payload.preferred(), "Edited.");
+                        assert!(payload.reason.is_none());
+                        assert!(!gate.can_cancel());
+                        true
+                    },
+                );
+                assert_eq!(outcome, DeliveryOutcome::ReviewShown);
+                assert_eq!(shared.dispatch(&AppEvent::PasteDone), AppState::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn hotkey_uses_only_the_initial_target_and_falls_back_to_both_versions() {
+        let destination = Origin::Hotkey.destination(|| "initial field");
+        let gate = paste::DeliveryGate::default();
+        let outcome = deliver(
+            destination,
+            result_for_delivery(),
+            &gate,
+            |text, field| {
+                assert_eq!(*field, "initial field");
+                assert_eq!(text, "Edited.");
+                PasteStatus::ResultWindow(FallbackReason::Password)
+            },
+            |payload| {
+                assert_eq!(payload.reason, Some(FallbackReason::Password));
+                let json = serde_json::to_value(payload).unwrap();
+                assert_eq!(json["original"], "original");
+                assert_eq!(json["edited"], "Edited.");
+                assert_eq!(json["reason"], "password");
+                true
+            },
+        );
+        assert_eq!(outcome, DeliveryOutcome::ResultShown);
+    }
+
+    #[test]
+    fn review_can_be_cancelled_before_show_and_reports_show_errors() {
+        let review = |gate: &paste::DeliveryGate, show: fn(ResultPayload) -> bool| {
+            deliver(
+                Destination::<()>::Review,
+                result_for_delivery(),
+                gate,
+                |_, _| panic!(),
+                show,
+            )
+        };
+        let cancelled = paste::DeliveryGate::default();
+        cancelled.cancel();
+        assert_eq!(
+            review(&cancelled, |_| panic!("cancelled")),
+            DeliveryOutcome::Cancelled
+        );
+        assert_eq!(
+            review(&paste::DeliveryGate::default(), |_| false),
+            DeliveryOutcome::ResultFailed
+        );
+    }
+
+    #[test]
+    fn cancelled_delivery_never_calls_paste_or_show_and_late_cancel_keeps_actual_result() {
+        let cancelled = paste::DeliveryGate::default();
+        cancelled.cancel();
+        let status = deliver(
+            Origin::Hotkey.destination(|| "field"),
+            result_for_delivery(),
+            &cancelled,
+            |_, _| panic!("paste after cancel"),
+            |_| panic!("show after cancel"),
+        );
+        assert_eq!(status, DeliveryOutcome::Cancelled);
+
+        let committed = paste::DeliveryGate::default();
+        let status = deliver(
+            Destination::<()>::Review,
+            result_for_delivery(),
+            &committed,
+            |_, _| panic!("unexpected paste"),
+            |_| {
+                committed.cancel();
+                true
+            },
+        );
+        assert_eq!(status, DeliveryOutcome::ReviewShown);
+        assert!(!committed.cancelled());
     }
 }
 
@@ -1047,8 +1261,12 @@ mod integration_tests {
                     assert_eq!(issue.title, "Transcription failed");
                     issue
                 }
-                ProcessingOutcome::Text { text, warning } if !fail_stt => {
-                    assert_eq!(text, raw);
+                ProcessingOutcome::Text {
+                    original,
+                    edited: None,
+                    warning,
+                } if !fail_stt => {
+                    assert_eq!(original, raw);
                     assert_eq!(warning, Some(ApiError::CreditBalanceExhausted));
                     notifications::delivery_issue(DeliveryOutcome::PasteSent, warning).unwrap()
                 }
@@ -1100,9 +1318,11 @@ mod integration_tests {
         // Then
         match outcome {
             ProcessingOutcome::Text {
-                text,
+                original,
+                edited: Some(text),
                 warning: None,
             } => {
+                assert_eq!(original, "hello world");
                 assert_eq!(text, "Hello, world!");
             }
             other => panic!("ожидался Text, получено: {other:?}"),
@@ -1163,15 +1383,67 @@ mod integration_tests {
         // Then: текст извлечен из message-элемента, reasoning-элемент пропущен
         match outcome {
             ProcessingOutcome::Text {
-                text,
+                original,
+                edited: Some(text),
                 warning: None,
             } => {
+                assert_eq!(original, "test transcription result");
                 assert_eq!(
                     text, "Test transcription result.",
                     "текст должен быть извлечен из message-элемента enhance-ответа"
                 );
             }
             other => panic!("ожидался Text, получено: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_and_incomplete_edits_must_keep_only_the_full_original() {
+        let original = "A complete sentence.";
+        for incomplete in [true, false] {
+            let server = MockServer::start().await;
+            let config = make_test_config(&server.uri());
+            Mock::given(path("/v1/audio/transcriptions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "text": original })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut edit = make_responses_json(if incomplete { "A complete" } else { original });
+            if incomplete {
+                edit["status"] = "incomplete".into();
+            }
+            Mock::given(path("/v1/responses"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(edit))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let outcome = process_audio(
+                &generate_tone(16000, 1000, 0.3),
+                &make_test_format(),
+                &config,
+                "test-key",
+                &AtomicBool::new(false),
+                || {},
+            )
+            .await;
+            let ProcessingOutcome::Text {
+                original: text,
+                edited,
+                warning,
+            } = outcome
+            else {
+                panic!("expected original")
+            };
+            assert_eq!(text, original);
+            assert!(edited.is_none());
+            assert_eq!(
+                warning,
+                incomplete.then_some(ApiError::InvalidResponse { status: 200 })
+            );
+            server.verify().await;
         }
     }
 
@@ -1284,10 +1556,11 @@ mod integration_tests {
         // Then
         match outcome {
             ProcessingOutcome::Text {
-                text,
+                original,
+                edited: None,
                 warning: None,
             } => {
-                assert_eq!(text, "raw dictation text");
+                assert_eq!(original, "raw dictation text");
             }
             other => panic!("ожидался Text, получено: {other:?}"),
         }
