@@ -230,7 +230,7 @@
 </section>
 
 <style>
-  .binding { flex: 1; display: flex; flex-direction: column; min-width: 0; gap: 17px }
+  .binding { flex: 1 0 auto; display: flex; flex-direction: column; min-width: 0; gap: 17px }
   .top {
     padding: 17px 18px 16px;
     background: var(--well);
@@ -294,6 +294,7 @@
     .controls { grid-template-columns: 1fr; gap: 12px }
     .controls > .plus { display: none }
     .preset { width: 100%; justify-content: flex-start }
+    .listen { white-space: normal }
   }
   @media (pointer: coarse) {
     .mod, .listen, .preset, .group .choice { min-height: 44px }

@@ -276,7 +276,7 @@
   .plug {
     --accent-key: var(--yellow);
     display: flex;
-    flex: 1;
+    flex: 1 0 auto;
     flex-direction: column;
     gap: 16px;
     padding-bottom: 3px;
@@ -351,9 +351,10 @@
     color: var(--sub);
   }
   .invalid .hint, .link-error { color: var(--peach) }
-  .issue { gap: 10px; align-items: center }
+  .issue { gap: 10px; align-items: center; flex-wrap: wrap }
+  .issue > div { flex: 1 0 13em; overflow-wrap: anywhere }
   .issue strong { color: var(--ink) }
-  .issue .link { margin-left: auto }
+  .issue .link { margin-left: auto; flex: none }
   .link-error { overflow-wrap: anywhere }
   .link { color: var(--blue); font-size: 13px; white-space: nowrap; padding: 7px 0 }
   .link:hover { text-decoration: underline }
@@ -367,5 +368,9 @@
     .intro { padding: 14px }
     .intro h2 { font-size: 18px; max-width: 100% }
     .intro p:not(.shortcut) { max-width: 100% }
+  }
+  @container (max-width: 330px) {
+    .entry { flex-wrap: wrap; justify-content: flex-end }
+    input, .stored { flex-basis: 100% }
   }
 </style>

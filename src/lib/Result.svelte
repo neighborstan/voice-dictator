@@ -287,9 +287,9 @@
 {/snippet}
 
 {#snippet versionButton(which: View, symbol: string, label: string)}
-  <button aria-pressed={view === which} onclick={() => (view = which)}>
+  <button title={label} aria-label={label} aria-pressed={view === which} onclick={() => (view = which)}>
     <Icon name={symbol} size={16} />
-    {label}
+    <span>{label}</span>
   </button>
 {/snippet}
 
@@ -629,8 +629,9 @@
   .notice p { margin-top: 2px; font-size: 12.5px; line-height: 18px; color: var(--sub); }
   .notice .warning { color: var(--yellow); }
   .extra { margin-inline-start: auto; }
-  footer .pair { --pair: 132px; flex: none; }
-  footer .primary { flex: none; min-width: 150px; }
+  footer .pair { --pair: 132px; flex: none; max-width: 100%; flex-wrap: wrap; }
+  footer .pair button { flex-grow: 1; }
+  footer .primary { flex: none; min-width: min(150px, 100%); }
 
   dialog {
     max-width: min(390px, 94vw);
@@ -662,15 +663,36 @@
     footer .status { font-size: 12px; }
   }
 
-  @container (max-width: 405px) {
+  @container (300px < width <= 405px) {
     .versions button :global(svg) { display: none; }
     .versions button { font-size: 12px; }
+  }
+
+  @container (max-width: 405px) {
     .sheet.both { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); flex-basis: 226px; }
     footer { flex-wrap: wrap; }
   }
 
+  @container (max-width: 300px) {
+    .versions button span, .leaf-top .copy-key span { display: none; }
+    .leaf-top .copy-key { width: 32px; }
+    .notice { display: grid; grid-template-columns: auto minmax(0, 1fr); overflow-wrap: anywhere; }
+    .extra { grid-column: 1 / -1; max-width: 100%; white-space: normal; }
+  }
+
+  @media (max-height: 240px) {
+    dialog { max-height: calc(100vh - 16px); padding: 12px; }
+    dialog h2 { font-size: 16px; line-height: 21px; }
+    dialog p { margin: 4px 0 8px; }
+  }
+
   @media (pointer: coarse) {
     .versions button, .highlight, .extra, .leaf-top .copy-key, .leaf-top button.icon { min-width: 44px; min-height: 44px; }
+    @container (max-width: 200px) {
+      .review-bar { flex-wrap: wrap; }
+      .highlight { width: 100%; }
+      .highlight span { display: inline; }
+    }
   }
 
   @media (forced-colors: active) {

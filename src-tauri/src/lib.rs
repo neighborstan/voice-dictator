@@ -371,6 +371,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             indicator::get_indicator,
             tray::get_tray,
+            tray::fit_popup,
             tray::tray_action,
             workspace::get_session,
             workspace::control_session,

@@ -51,7 +51,7 @@
 
 <div role="status" aria-atomic="true">
   {#if frame?.stage}
-    <Toast stage={frame.stage} language={frame.language} {seconds}
+    <Toast revision={frame.revision} stage={frame.stage} language={frame.language} {seconds}
       hiddenIcon={frame.hiddenIcon} tip={frame.tip} />
   {/if}
 </div>

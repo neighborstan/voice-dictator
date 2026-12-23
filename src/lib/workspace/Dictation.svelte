@@ -214,7 +214,7 @@
     font: 600 14px/20px var(--font);
     gap: 8px;
   }
-  .progress { width: var(--pair); display: inline-flex; align-items: center; gap: 7px; color: var(--sub); font-size: 13px; }
+  .progress { min-width: var(--pair); display: inline-flex; align-items: center; gap: 7px; color: var(--sub); font-size: 13px; }
   .progress :global(svg) { color: var(--cyan); }
   .issue { margin-top: 8px; align-self: flex-start; color: var(--yellow); }
   .home-rows { gap: 4px; margin-top: 12px; }
@@ -223,6 +223,12 @@
     .ready:not(.long) .graphic { width: calc(100% - 206px); right: 6px; }
     .actions { --pair: 116px; }
     .actions:not(.pair) .action { min-width: 148px; }
+  }
+  @container content (max-width: 300px) {
+    .lead { width: 100%; padding: 14px; }
+    .pair { width: 100%; flex-direction: column; --pair: 100%; }
+    .pair button { flex: none; }
+    .progress { justify-content: center; }
   }
   @media (pointer: coarse) {
     .actions { --pair-height: 44px; }

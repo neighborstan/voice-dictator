@@ -62,4 +62,13 @@
   .brand { margin-right: auto; font-size: 15px; letter-spacing: -.3px; }
   .brand > * { pointer-events: none; }
   .brand img { box-shadow: var(--lift); border-radius: var(--control-radius); }
+
+  @media (max-width: 360px) {
+    main { padding-inline: 8px; }
+    .brand span { display: none; }
+  }
+  @media (pointer: coarse) and (max-width: 250px) {
+    .brand { display: none; }
+    header { gap: 4px; justify-content: space-between; }
+  }
 </style>

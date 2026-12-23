@@ -59,7 +59,9 @@
     if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
     let next: number;
     switch (event.key) {
+      case "ArrowLeft":
       case "ArrowUp": next = (index + sections.length - 1) % sections.length; break;
+      case "ArrowRight":
       case "ArrowDown": next = (index + 1) % sections.length; break;
       case "Home": next = 0; break;
       case "End": next = sections.length - 1; break;
@@ -120,6 +122,11 @@
     const listener = listen("show-result", revealResult).catch(() => null);
     return () => { void listener.then((remove) => remove?.()); };
   });
+
+  // The sections share their scroll container. Don't open the next one at the previous footer.
+  onMount(() => section.subscribe(() => {
+    for (const element of document.querySelectorAll("main, main > .panel")) element.scrollTop = 0;
+  }));
 </script>
 
 <div class="workspace">
@@ -230,6 +237,8 @@
     flex-direction: column;
     padding: 0 12px 12px;
     overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--edge) transparent;
     background: var(--side);
     box-shadow: inset -1px 0 0 light-dark(#6f8cab44, #131d2b88), inset 1px 0 0 var(--sheen);
     user-select: none;
@@ -308,10 +317,10 @@
     border-radius: var(--panel-radius);
     box-shadow: var(--push);
   }
-  .notice { margin-bottom: 12px; padding: 4px 6px 4px 12px; color: var(--live); font-size: 13px; }
-  .notice button { margin-inline-start: auto; }
-  .dock { margin-top: 10px; justify-content: space-between; }
-  .dock .action { width: var(--pair); }
+  .notice { margin-bottom: 12px; padding: 4px 6px 4px 12px; color: var(--live); font-size: 13px; overflow-wrap: anywhere; }
+  .notice button { flex: none; margin-inline-start: auto; }
+  .dock { margin-top: 10px; flex-wrap: wrap; }
+  .dock .action { width: var(--pair); margin-inline-start: auto; }
   .progress { font-variant-numeric: tabular-nums; white-space: nowrap; gap: 8px; }
   .progress i { width: 7px; height: 7px; border-radius: 3px; background: var(--live); }
   @media (max-width: 780px) {
@@ -328,8 +337,40 @@
     .brand, button.nav { justify-content: center; }
     .brand span, .nav .name { display: none; }
     button.nav { min-height: 44px; padding: 0; }
-    .valid { position: absolute; top: 3px; left: calc(50% + 5px); }
+    .valid { position: absolute; top: 3px; right: 1px; }
     .valid :global(.vd-symbol) { width: 13px; height: 13px; }
+  }
+  @media (min-width: 361px) and (max-width: 699px) and (max-height: 300px) {
+    .rail { padding-block: 4px; }
+    nav { flex: 1; }
+    button.nav { flex: 1; min-height: 32px; }
+    @media (max-height: 260px) {
+      .brand { display: none; }
+    }
+  }
+  @media (max-width: 360px) {
+    .workspace {
+      --gap: 12px;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+    }
+    .brand { display: none; }
+    .rail { padding: 4px var(--gap); }
+    nav { flex-direction: row; }
+    button.nav { flex: 1; min-height: 36px; }
+  }
+  /* Keep a single scroll surface when the title and recording controls fill the window. */
+  @media (max-height: 300px), (max-width: 360px) {
+    main { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
+    .panel:not(.review) { flex: 1 0 auto; overflow: visible; }
+    .review { min-height: 110px; }
+  }
+  @container content (max-width: 330px) {
+    .panel :global(.item) { flex-wrap: wrap; row-gap: 4px; }
+    .panel :global(.item .choice), .panel :global(.item .shortcut) { flex: 0 0 100%; max-width: 100%; }
+  }
+  @container content (max-width: 270px) {
+    .settings :global(footer .pair) { --pair: 100%; width: 100%; flex-wrap: wrap; }
   }
   @media (pointer: coarse) {
     .workspace { --title-height: 68px; }

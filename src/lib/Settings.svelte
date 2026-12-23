@@ -287,6 +287,7 @@
   .shortcut:hover .edit { text-decoration: underline }
   .preview {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     place-items: center;
     min-height: 112px;
     margin: 16px 0 6px;
@@ -294,6 +295,7 @@
     box-shadow: var(--sink);
     border-radius: var(--panel-radius);
   }
+  .preview :global(.toast) { max-width: 100% }
   footer { margin-top: auto; padding: 9px 0 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
   .pair { margin-left: auto }
   .reset { color: var(--sub); padding-left: 0; font-weight: 500 }
@@ -305,6 +307,9 @@
   @container (max-width: 540px) {
     .models :global(.choice) { width: 46% }
     .models :global(.minor) { text-wrap: balance }
+  }
+  @container (max-width: 330px) {
+    .shortcut { justify-content: flex-start }
   }
   @media (pointer: coarse) {
     .shortcut, .reset { min-height: 44px }

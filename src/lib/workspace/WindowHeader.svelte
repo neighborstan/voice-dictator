@@ -105,7 +105,7 @@
     user-select: none;
   }
   .heading { min-width: 0; }
-  .tools { flex: none; }
+  .tools { flex: none; max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
   .status {
     gap: 8px;
     color: var(--sub);
@@ -129,5 +129,8 @@
   @media (pointer: coarse) {
     header { flex-wrap: wrap; }
     .tools { margin-inline-start: auto; }
+    @container content (max-width: 270px) {
+      header .tools :global(button) { width: 32px; }
+    }
   }
 </style>

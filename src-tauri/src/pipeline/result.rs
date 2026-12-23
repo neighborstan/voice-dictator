@@ -235,11 +235,12 @@ fn show_manual<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         } else {
             "Voice Dictator — Result"
         };
+        let size = crate::workspace::sizing::RESULT.for_app(app);
         let window = WebviewWindowBuilder::new(app, MANUAL, WebviewUrl::App("/result".into()))
             .title(title)
             .background_color(crate::workspace::background(&config.theme))
-            .inner_size(560.0, 420.0)
-            .min_inner_size(490.0, 380.0)
+            .inner_size(size.initial.width, size.initial.height)
+            .min_inner_size(size.minimum.width, size.minimum.height)
             .always_on_top(true)
             .decorations(false)
             .center()

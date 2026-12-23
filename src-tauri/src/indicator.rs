@@ -33,7 +33,7 @@ pub(crate) struct Indicator {
 }
 
 #[cfg(windows)]
-pub(crate) use desktop::{dismiss_docked, peek, refresh, setup, show};
+pub(crate) use desktop::{dismiss_docked, fit, peek, refresh, setup, show, LABEL};
 
 #[cfg(not(windows))]
 pub(crate) fn refresh<R: Runtime>(_: &AppHandle<R>) {}
@@ -76,7 +76,7 @@ mod desktop {
         SWP_NOZORDER, SWP_SHOWWINDOW,
     };
 
-    pub(super) const LABEL: &str = "indicator";
+    pub(crate) const LABEL: &str = "indicator";
     const EVENT: &str = "indicator-changed";
     const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
     const LEAVE_GRACE: Duration = Duration::from_millis(320);
@@ -143,6 +143,15 @@ mod desktop {
             self.stage = None;
             self.layout = None;
             self.deadline = None;
+        }
+
+        fn measured(&self, revision: u64, size: geometry::Measurement) -> Option<Placement> {
+            if self.stage.is_none() || self.revision != revision {
+                return None;
+            }
+            let previous = self.layout?;
+            let next = previous.measured(size);
+            (previous != next).then_some(next)
         }
 
         fn tick(&mut self, revision: u64, now: Instant, hovered: bool) -> bool {
@@ -309,7 +318,7 @@ mod desktop {
             state.layout = Some(layout);
             state.deadline = timeout.map(|wait| Instant::now() + wait);
         }
-        if !publish(&window) || !position(&window, Some(layout)) {
+        if !publish(&window) || !position(&window, Change::Show(layout)) {
             tracing::warn!("could not show indicator");
             model
                 .state
@@ -323,6 +332,37 @@ mod desktop {
             start_expiry(app.clone(), revision, wait);
         }
         true
+    }
+
+    pub(crate) fn fit<R: Runtime>(app: &AppHandle<R>, revision: u64, size: geometry::Measurement) {
+        let model = app.state::<Indicator>();
+        let Some(layout) = model
+            .state
+            .lock()
+            .expect("indicator mutex poisoned")
+            .measured(revision, size)
+        else {
+            return;
+        };
+        let Some(window) = app.get_webview_window(LABEL) else {
+            return;
+        };
+        // Не повторяем show и не сдвигаем срок скрытия при уточнении размера.
+        if position(&window, Change::Resize(layout)) {
+            let tip_changed = {
+                let mut state = model.state.lock().expect("indicator mutex poisoned");
+                if state.revision != revision {
+                    return;
+                }
+                state
+                    .layout
+                    .replace(layout)
+                    .is_some_and(|old| old.tip != layout.tip)
+            };
+            if tip_changed {
+                publish(&window);
+            }
+        }
     }
 
     fn start_expiry<R: Runtime>(app: AppHandle<R>, revision: u64, wait: Duration) {
@@ -377,18 +417,25 @@ mod desktop {
 
     fn hide<R: Runtime>(app: &AppHandle<R>) {
         if let Some(window) = app.get_webview_window(LABEL) {
-            position(&window, None);
+            position(&window, Change::Hide);
             publish(&window);
         }
     }
 
-    fn position<R: Runtime>(window: &WebviewWindow<R>, layout: Option<Placement>) -> bool {
+    enum Change {
+        Show(Placement),
+        Resize(Placement),
+        Hide,
+    }
+
+    fn position<R: Runtime>(window: &WebviewWindow<R>, change: Change) -> bool {
         let Ok(hwnd) = window.hwnd() else {
             return false;
         };
-        let (bounds, flags) = match layout {
-            Some(p) => (p.window, SWP_SHOWWINDOW),
-            None => (
+        let (bounds, flags) = match change {
+            Change::Show(p) => (p.window, SWP_SHOWWINDOW),
+            Change::Resize(p) => (p.window, SWP_NOZORDER),
+            Change::Hide => (
                 geometry::Bounds::default(),
                 SWP_HIDEWINDOW | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE,
             ),
@@ -411,6 +458,28 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn resizing_a_notification_keeps_its_deadline_and_ignores_stale_measurements() {
+            let now = Instant::now();
+            let deadline = now + Duration::from_secs(2);
+            let mut status = Status {
+                ready: true,
+                stage: Some(Stage::Done),
+                revision: 3,
+                deadline: Some(deadline),
+                layout: Some(geometry::test_layout(Dock::Center)),
+                ..Default::default()
+            };
+            let size = geometry::Measurement::new(248.0, 46.0, 1.5).unwrap();
+            assert!(status.measured(2, size).is_none());
+            status.layout = status.measured(3, size);
+            assert_eq!(status.layout.unwrap().panel.height, 69);
+            assert_eq!(status.deadline, Some(deadline));
+            assert!(status.measured(3, size).is_none());
+            assert!(!status.tick(3, deadline, false));
+            assert!(status.measured(3, size).is_none());
+        }
 
         #[test]
         fn cold_start_keeps_only_the_latest_stage() {

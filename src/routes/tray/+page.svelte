@@ -3,6 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import Icon from "$lib/Icon.svelte";
+  import { fitPopup } from "$lib/popup-size";
   import { clock } from "../indicator/Toast.svelte";
 
   type Item = {
@@ -96,9 +97,11 @@
       if (disposed || frame?.revision !== next.revision) return;
       const items = buttons();
       const preferred = next.confirm ? "close" : active;
-      (items.find((item) => item.dataset.action === preferred)
+      const selected = items.find((item) => item.dataset.action === preferred)
         ?? items.find((item) => item.classList.contains("control"))
-        ?? items[0])?.focus({ preventScroll: true });
+        ?? items[0];
+      selected?.focus({ preventScroll: true });
+      selected?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
 
     const subscription = listen<Frame>("tray-changed", ({ payload }) => void update(payload));
@@ -118,7 +121,8 @@
 
 <div class="panel" bind:this={panel}>
   {#if frame?.confirm}
-    <div role="alertdialog" aria-modal="true" aria-labelledby="question" aria-describedby="reason" class="confirm">
+    <div role="alertdialog" aria-modal="true" aria-labelledby="question" aria-describedby="reason" class="confirm"
+      use:fitPopup={{ revision: frame.revision, width: 298 }}>
       <h2 id="question"><Icon name="alert" />{ru ? "Выйти из приложения?" : "Exit Voice Dictator?"}</h2>
       <p id="reason">{frame.confirm}</p>
       <div class="commands">
@@ -131,7 +135,8 @@
       </div>
     </div>
   {:else if frame}
-    <div class="menu" role="dialog" aria-label={ru ? "Меню трея" : "Tray menu"}>
+    <div class="menu" role="dialog" aria-label={ru ? "Меню трея" : "Tray menu"}
+      use:fitPopup={{ revision: frame.revision, width: 298 }}>
       <header>
         <img src="/rhythm.svg" width="32" height="32" alt="" />
         <div>
@@ -172,14 +177,21 @@
     background: transparent;
     overflow: hidden;
   }
-  .panel { height: 100vh; user-select: none; }
+  .panel {
+    height: 100vh;
+    overflow: auto;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+    user-select: none;
+    border-radius: 6px;
+  }
   .menu, .confirm {
     background: var(--canvas);
     color: var(--ink);
     box-shadow: var(--float);
     border: 1px solid var(--edge);
     border-radius: 6px;
-    height: 100%;
+    min-width: 240px;
   }
   .menu { padding: 0 9px 7px; }
   header {
@@ -240,13 +252,14 @@
     align-items: center;
     gap: 5px;
     padding: 4px;
-    height: 93px;
+    min-height: 93px;
     margin-bottom: 9px;
     background: var(--well);
     box-shadow: var(--push);
     border-radius: 6px;
   }
   .details {
+    overflow-wrap: anywhere;
     text-align: left;
     flex: 1;
     flex-direction: column;
@@ -258,7 +271,7 @@
   }
   .details strong { color: var(--yellow); font: 600 13px/18px var(--font); }
   .dismiss { width: 32px; padding: 6px; }
-  .confirm { display: flex; flex-direction: column; padding: 16px; }
+  .confirm { display: flex; flex-direction: column; padding: 16px; min-height: 152px; }
   h2 { display: flex; align-items: center; gap: 8px; font: 600 16px/21px var(--font); }
   h2 :global(svg) { color: var(--yellow); }
   .confirm p { margin: 6px 0; color: var(--sub); font: 400 13px/18px var(--font); }

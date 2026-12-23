@@ -29,8 +29,10 @@
 
 <script lang="ts">
   import Icon from "$lib/Icon.svelte";
+  import { fitPopup } from "$lib/popup-size";
 
-  let { stage, language, seconds = 0, hiddenIcon = false, tip = null }: {
+  let { revision = 0, stage, language, seconds = 0, hiddenIcon = false, tip = null }: {
+    revision?: number;
     stage: Stage;
     language: string;
     seconds?: number;
@@ -41,7 +43,8 @@
   let note = $derived(describe(stage, language === "ru", hiddenIcon));
 </script>
 
-<div class="toast" data-stage={stage.kind} style:--tone={"var(--" + note[1] + ")"}>
+<div class="toast" data-stage={stage.kind} style:--tone={"var(--" + note[1] + ")"}
+  use:fitPopup={{ revision, width: 248 }}>
   <span class="glyph">
     {#if note[0] === "logo"}
       <img src="/rhythm.svg" width="28" height="28" alt="" />

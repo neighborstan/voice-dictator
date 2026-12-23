@@ -270,6 +270,33 @@ pub(crate) async fn get_tray<R: Runtime>(window: WebviewWindow<R>) {
     }
 }
 
+/// Размер сообщает только сама панель. Геометрия и проверка актуальности
+/// выполняются на главном потоке, как и показ/скрытие соответствующего окна.
+#[tauri::command]
+pub(crate) async fn fit_popup<R: Runtime>(
+    window: WebviewWindow<R>,
+    revision: u64,
+    width: f64,
+    height: f64,
+    scale: f64,
+) {
+    #[cfg(windows)]
+    {
+        let Some(size) = geometry::Measurement::new(width, height, scale) else {
+            return;
+        };
+        let app = window.app_handle().clone();
+        let fit = match window.label() {
+            PANEL => panel::fit::<R>,
+            crate::indicator::LABEL => crate::indicator::fit::<R>,
+            _ => return,
+        };
+        let _ = window.run_on_main_thread(move || fit(&app, revision, size));
+    }
+    #[cfg(not(windows))]
+    let _ = (window, revision, width, height, scale);
+}
+
 /// Действия из панели проверяются и исполняются в очереди событий приложения.
 #[tauri::command]
 pub(crate) async fn tray_action<R: Runtime>(

@@ -1,4 +1,8 @@
 //! Связь между главным окном, сеансом и параметрами интерфейса.
+pub(crate) mod sizing;
+#[cfg(windows)]
+pub(crate) use sizing::text_scale;
+
 use std::sync::atomic::Ordering;
 
 use tauri::{
@@ -54,11 +58,12 @@ pub(crate) fn show_main<R: Runtime>(app: &AppHandle<R>, section: &str) -> Result
         "record" => "/settings?section=record",
         _ => "/settings",
     };
+    let size = sizing::MAIN.for_app(app);
     let window = WebviewWindowBuilder::new(app, WORKSPACE, WebviewUrl::App(route.into()))
         .title("Voice Dictator")
         .background_color(background(&app.state::<Settings>().current().theme))
-        .inner_size(880.0, 426.0)
-        .min_inner_size(520.0, 400.0)
+        .inner_size(size.initial.width, size.initial.height)
+        .min_inner_size(size.minimum.width, size.minimum.height)
         .decorations(false)
         .resizable(true)
         .center()

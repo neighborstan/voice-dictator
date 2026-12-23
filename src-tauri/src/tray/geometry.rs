@@ -8,6 +8,27 @@ use windows_sys::Win32::{
 pub(crate) const INDICATOR_WIDTH: f64 = 248.0;
 pub(crate) const INDICATOR_HEIGHT: f64 = 46.0;
 
+/// Замер от WebView2. Его масштаб уже включает DPI монитора.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Measurement {
+    width: f64,
+    height: f64,
+    scale: f64,
+}
+
+impl Measurement {
+    pub fn new(width: f64, height: f64, scale: f64) -> Option<Self> {
+        ((32.0..=1024.0).contains(&width)
+            && (24.0..=2048.0).contains(&height)
+            && (0.5..=16.0).contains(&scale))
+        .then_some(Self {
+            width,
+            height,
+            scale,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Bounds {
     pub x: i32,
@@ -33,12 +54,30 @@ pub(crate) enum Dock {
     Center,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {
     pub window: Bounds,
     pub panel: Bounds,
     pub tip: Option<i32>,
     pub hidden_icon: bool,
+    area: Bounds,
+    tray: Option<Bounds>,
+    dock: Dock,
+}
+
+impl Placement {
+    // Уточнение размера не должно переносить индикатор на монитор окна,
+    // случайно получившего фокус во время обработки.
+    pub fn measured(self, size: Measurement) -> Self {
+        locate(
+            self.area,
+            self.tray,
+            self.dock,
+            size.width,
+            size.height,
+            size.scale,
+        )
+    }
 }
 
 pub(crate) fn tray_rect<R: Runtime>(app: &AppHandle<R>) -> Option<Bounds> {
@@ -101,7 +140,7 @@ pub(crate) fn placement<R: Runtime>(
         dock,
         width,
         height,
-        monitor.scale_factor(),
+        monitor.scale_factor() * crate::workspace::text_scale(),
     ))
 }
 
@@ -114,7 +153,6 @@ fn locate(
     scale: f64,
 ) -> Placement {
     let px = |value: f64| (value * scale).round() as i32;
-    let (w, h) = (px(width), px(height));
     // Прозрачные поля под тень индикатора пропускают мышь. У меню поля нет.
     let margin = if dock == Dock::Menu { 0 } else { px(12.0) };
     let (right, bottom) = (area.x + area.width, area.y + area.height);
@@ -122,7 +160,13 @@ fn locate(
         .map(Bounds::center)
         .unwrap_or((right - px(150.0), bottom));
     let hidden_icon = tray.is_none() || area.contains(cx, cy);
-    let pad = px(10.0);
+    let pad = px(10.0).min(area.width.min(area.height) / 4);
+    // Округление вниз может отрезать последнюю строку при дробном масштабе.
+    let fit = |value: f64, available: i32| {
+        ((value * scale).ceil() as i32).clamp(1, (available - 2 * pad).max(1))
+    };
+    let w = fit(width, area.width);
+    let mut h = fit(height, area.height);
     let mut x = match dock {
         Dock::Center => area.x + (area.width - w) / 2,
         Dock::Tray | Dock::Menu => cx - w / 2,
@@ -135,7 +179,7 @@ fn locate(
     } else {
         tray.map_or(bottom, |rect| rect.y.min(bottom)) - h - pad
     }
-    .max(area.y + pad);
+    .clamp(area.y + pad, (bottom - pad - h).max(area.y + pad));
     // У меню и индикатора общий нижний край. На узком экране сначала
     // сдвигаем меню к краю, а если там тесно, размещаем его выше таймера.
     let top = bottom - px(INDICATOR_HEIGHT) - px(12.0);
@@ -149,6 +193,11 @@ fn locate(
             } else if before >= area.x + pad {
                 x = before;
             } else {
+                // Когда сбоку места нет, длинное меню прокручивается над индикатором.
+                let available = top - area.y - 2 * pad;
+                if available >= px(80.0) {
+                    h = h.min(available);
+                }
                 y = (top - h - pad).max(area.y + pad);
             }
         }
@@ -171,6 +220,29 @@ fn locate(
         panel,
         tip,
         hidden_icon,
+        area,
+        tray,
+        dock,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_layout(dock: Dock) -> Placement {
+    let area = Bounds {
+        x: 0,
+        y: 0,
+        width: 3440,
+        height: 1392,
+    };
+    let icon = Bounds {
+        x: 3250,
+        y: 1392,
+        width: 30,
+        height: 48,
+    };
+    match dock {
+        Dock::Menu => locate(area, Some(icon), dock, 298.0, 226.0, 1.0),
+        _ => locate(area, None, dock, INDICATOR_WIDTH, INDICATOR_HEIGHT, 1.0),
     }
 }
 
@@ -183,6 +255,50 @@ mod tests {
         width: 1920,
         height: 1040,
     };
+
+    #[test]
+    fn fractional_webview_scale_rounds_up_once_and_keeps_the_anchor() {
+        let menu = test_layout(Dock::Menu);
+        let fractional = Measurement::new(298.0, 225.78125, 1.12).unwrap();
+        let next = menu.measured(fractional);
+        assert_eq!((next.window.width, next.window.height), (334, 253));
+        assert_eq!(menu.window.center().0, menu.tray.unwrap().center().0);
+        // При увеличении панель немного смещается влево, чтобы сохранить отступ.
+        assert_eq!(next.window.x + next.window.width, 3440 - 11);
+        assert_eq!(next.window.y + next.window.height, 1392 - 11);
+        assert_eq!(next.measured(fractional), next);
+        let dpi = Measurement::new(298.0, 226.0, 1.5).unwrap();
+        let larger = next.measured(dpi);
+        assert_eq!((larger.window.width, larger.window.height), (447, 339));
+        assert_eq!(larger.measured(dpi), larger);
+        assert_eq!(larger.measured(fractional), next);
+    }
+
+    #[test]
+    fn tall_content_is_limited_to_the_work_area_on_a_secondary_monitor() {
+        let area = Bounds {
+            x: -510,
+            y: -320,
+            width: 510,
+            height: 320,
+        };
+        let initial = locate(area, None, Dock::Menu, 298.0, 226.0, 1.0);
+        let size = Measurement::new(298.0, 600.0, 2.0).unwrap();
+        let menu = initial.measured(size).window;
+        assert_eq!(menu.x, area.x + 20);
+        assert_eq!(menu.width, area.width - 40);
+        assert!(menu.y >= area.y + 20);
+        assert!(menu.height > 0 && menu.y + menu.height <= -20);
+    }
+
+    #[test]
+    fn invalid_measurements_do_not_resize_windows() {
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, 10000.0] {
+            assert!(Measurement::new(invalid, 226.0, 1.0).is_none());
+            assert!(Measurement::new(298.0, invalid, 1.0).is_none());
+            assert!(Measurement::new(298.0, 226.0, invalid).is_none());
+        }
+    }
 
     #[test]
     fn editor_monitor_and_scale_keep_the_panel_centered_above_the_taskbar() {

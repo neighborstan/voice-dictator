@@ -2,12 +2,12 @@
 use std::sync::Mutex;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewUrl,
-    WebviewWindowBuilder, WindowEvent,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use super::{
     current,
-    geometry::{self, Dock},
+    geometry::{self, Dock, Measurement, Placement},
     model::Snapshot,
     PANEL, TRAY_ID,
 };
@@ -23,6 +23,7 @@ struct Popup {
     revision: u64,
     session: u64,
     confirm: Option<u64>,
+    layout: Option<Placement>,
 }
 
 impl Popup {
@@ -44,6 +45,16 @@ impl Popup {
     fn hide(&mut self) {
         self.visible = false;
         self.confirm = None;
+        self.layout = None;
+    }
+
+    fn measured(&self, revision: u64, size: Measurement) -> Option<Placement> {
+        if !self.visible || self.revision != revision {
+            return None;
+        }
+        let previous = self.layout?;
+        let next = previous.measured(size);
+        (next.window != previous.window).then_some(next)
     }
 }
 
@@ -175,7 +186,7 @@ fn present<R: Runtime>(app: &AppHandle<R>, view: &Snapshot, focus: bool) {
         return;
     };
     let frame = view.frame(revision, confirm);
-    // Фиксированная шапка и строки с предсказуемой высотой для обоих языков.
+    // Начальный размер до замера страницы, в том числе при холодном старте.
     let height = if confirm {
         152.
     } else {
@@ -186,13 +197,8 @@ fn present<R: Runtime>(app: &AppHandle<R>, view: &Snapshot, focus: bool) {
         return;
     };
     let result = geometry::placement(app, Dock::Menu, 298., height).and_then(|layout| {
-        let bounds = layout.window;
-        window
-            .set_position(PhysicalPosition::new(bounds.x, bounds.y))
-            .ok()?;
-        window
-            .set_size(PhysicalSize::new(bounds.width as u32, bounds.height as u32))
-            .ok()?;
+        position(&window, layout).ok()?;
+        access(app, |p| p.layout = Some(layout));
         window.emit_to(PANEL, "tray-changed", frame).ok()?;
         if focus {
             window.show().ok()?;
@@ -204,6 +210,24 @@ fn present<R: Runtime>(app: &AppHandle<R>, view: &Snapshot, focus: bool) {
         tracing::warn!("custom tray failed, restoring native menu");
         hide(app);
         fallback(app);
+    }
+}
+
+fn position<R: Runtime>(window: &WebviewWindow<R>, layout: Placement) -> tauri::Result<()> {
+    let bounds = layout.window;
+    window.set_position(PhysicalPosition::new(bounds.x, bounds.y))?;
+    window.set_size(PhysicalSize::new(bounds.width as u32, bounds.height as u32))
+}
+
+pub(super) fn fit<R: Runtime>(app: &AppHandle<R>, revision: u64, size: Measurement) {
+    let Some(layout) = access(app, |p| p.measured(revision, size)) else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window(PANEL) {
+        // Если ОС отказала в изменении размера, в панели остаётся прокрутка.
+        if position(&window, layout).is_ok() {
+            access(app, |p| p.layout = Some(layout));
+        }
     }
 }
 
@@ -231,6 +255,27 @@ pub(super) fn action<R: Runtime>(app: &AppHandle<R>, revision: u64, action: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_measurements_cannot_resize_a_new_or_hidden_menu() {
+        let mut state = Popup {
+            ready: true,
+            layout: Some(geometry::test_layout(Dock::Menu)),
+            ..Default::default()
+        };
+        let (first, _) = state.next(1, false).unwrap();
+        let size = Measurement::new(298.0, 226.0, 1.25).unwrap();
+        state.layout = state.measured(first, size);
+        assert!(state.layout.is_some());
+        assert!(state.measured(first, size).is_none());
+        let (second, _) = state.next(2, false).unwrap();
+        let other = Measurement::new(298.0, 152.0, 1.25).unwrap();
+        assert!(state.measured(first, other).is_none());
+        assert!(state.measured(second, other).is_some());
+        state.hide();
+        assert!(state.measured(second, other).is_none());
+    }
+
     #[test]
     fn closing_a_question_invalidates_its_action() {
         let mut state = Popup {
