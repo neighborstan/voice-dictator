@@ -97,7 +97,7 @@ pub fn transition(state: AppState, event: &AppEvent, mode: &RecordingMode) -> Ap
         (AppState::Enhancing, AppEvent::EnhancementDone) => AppState::Pasting,
         (AppState::Pasting, AppEvent::PasteDone) => AppState::Idle,
 
-        // Во время вставки только PasteDone завершает работу после очистки буфера.
+        // Отмену в Pasting обрабатывает исполнитель доставки и сообщает итог через PasteDone.
         (
             AppState::Transcribing | AppState::Enhancing,
             AppEvent::HotkeyPressed | AppEvent::Cancel,
@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn pasting_should_wait_for_cleanup_on_hotkey_press() {
+    fn pasting_should_wait_for_paste_done_on_hotkey_press() {
         // Given
         let state = AppState::Pasting;
         let mode = RecordingMode::Toggle;
@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn pasting_should_wait_for_cleanup_on_cancel_event() {
+    fn pasting_should_wait_for_paste_done_on_cancel_event() {
         // Given
         let state = AppState::Pasting;
         let mode = RecordingMode::Toggle;

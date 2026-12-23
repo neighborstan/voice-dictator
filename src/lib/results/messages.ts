@@ -10,10 +10,8 @@ const reasons: Labels = {
   terminal_review: ["Check control characters", "Проверьте управляющие символы"],
   focus_changed: ["The original field lost focus", "Фокус перешёл в другое поле"],
   clipboard_busy: ["Another app is using the clipboard", "Буфер обмена занят другой программой"],
-  clipboard_format: ["Cannot safely restore the clipboard format", "Нельзя восстановить формат буфера"],
   clipboard_changed: ["The clipboard changed or could not be verified", "Содержимое буфера изменилось или недоступно"],
   clipboard_unavailable: ["Clipboard unavailable", "Буфер обмена недоступен"],
-  restore_failed: ["Could not restore the clipboard", "Не удалось восстановить буфер обмена"],
   input_failed: ["Could not send the paste command", "Не удалось отправить команду вставки"],
 };
 
@@ -45,13 +43,6 @@ export function manualNotice(reason: string, ru: boolean) {
       title,
       icon: "warn",
       help: ru ? "Терминал может выполнить команду при вставке" : "Pasting may run a command in the terminal",
-    };
-  }
-  if (reason === "restore_failed") {
-    return {
-      title,
-      icon: "warn",
-      help: ru ? "Проверьте поле и буфер перед копированием" : "Check the field and clipboard before copying again",
     };
   }
   if (reason.startsWith("clipboard_")) {

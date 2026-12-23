@@ -82,10 +82,6 @@ fn local_detail(detail: &str) -> &'static str {
         "Check access to the system key store." => "Проверьте доступ к хранилищу ключей",
         "Try recording a longer phrase." => "Запишите более длинную фразу",
         "Could not show the result" => delivery(DeliveryOutcome::ResultFailed),
-        "Check your clipboard" => delivery(DeliveryOutcome::RestoreFailed),
-        "Could not restore clipboard or show result" => {
-            delivery(DeliveryOutcome::RestoreAndResultFailed)
-        }
         _ => "Проверьте настройки",
     }
 }
@@ -99,8 +95,6 @@ pub(super) fn delivery(outcome: DeliveryOutcome) -> &'static str {
         ResultShown => "Скопируйте текст из окна",
         ResultFailed => "Не удалось показать результат",
         Cancelled => "Отменено",
-        RestoreFailed => "Проверьте буфер обмена",
-        RestoreAndResultFailed => "Не удалось восстановить буфер и открыть результат",
     }
 }
 
@@ -172,8 +166,6 @@ fn short(message: &str) -> &'static str {
         "Original · Press Ctrl+V" => "Исходный текст · Ctrl+V",
         "Original · Copy from result" => "Исходный текст в окне",
         "Could not open Result" => "Результат недоступен",
-        "Clipboard restore failed" => "Сбой восстановления",
-        "Check your clipboard" => "Проверьте буфер обмена",
         _ => "Ошибка диктовки",
     }
 }

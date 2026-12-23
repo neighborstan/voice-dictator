@@ -294,7 +294,7 @@ fn dispatch_from<R: Runtime>(app: &AppHandle<R>, event: AppEvent, source: pipeli
     if matches!(event, AppEvent::Cancel | AppEvent::HotkeyPressed)
         && shared.current_state() == AppState::Pasting
     {
-        // The worker must release the temporary clipboard before another session starts.
+        // Следующая сессия может начаться только после завершения доставки.
         app.state::<pipeline::PipelineState>().cancel_delivery();
         tray::update_tray(app, AppState::Pasting);
         return;
@@ -428,7 +428,7 @@ pub fn run() {
 }
 
 // Tauri запрашивает выход без кода при уничтожении последнего окна.
-// Явный Quit (включая отложенный до восстановления буфера) передаёт код.
+// Явный Quit передаёт код и при выходе после завершения доставки.
 fn stay_in_tray(exit_code: Option<i32>, no_windows: bool) -> bool {
     exit_code.is_none() && no_windows
 }

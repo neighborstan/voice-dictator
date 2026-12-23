@@ -307,10 +307,10 @@ mod tests {
         assert_refused(&results, MANUAL, 1, "edited", 2);
         assert_refused(&results, MAIN, 2, "original", 1);
 
-        results.stage(example(3, Some(FallbackReason::ClipboardFormat)));
+        results.stage(example(3, Some(FallbackReason::ClipboardBusy)));
         let manual = results.latest(MANUAL, Some(2)).unwrap();
         assert_eq!(manual.original, "текст 3");
-        assert_eq!(manual.reason, Some(FallbackReason::ClipboardFormat));
+        assert_eq!(manual.reason, Some(FallbackReason::ClipboardBusy));
         results.clear_manual();
         assert!(results.latest(MANUAL, None).is_none());
         assert_refused(&results, MANUAL, 2, "edited", 3);

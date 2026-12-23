@@ -1,7 +1,7 @@
 <h1 align="center"><img src="static/rhythm.svg" width="36" height="36" align="top" alt=""> Voice Dictator</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src=".github/readme-img/badges/version.svg" alt="Версия 0.2.1"></a>
+  <a href="CHANGELOG.md"><img src=".github/readme-img/badges/version.svg" alt="Версия 0.2.2"></a>
   <a href="#быстрый-старт"><img src=".github/readme-img/badges/platform.svg" alt="Windows x64"></a>
   <a href="src-tauri/tauri.conf.json"><img src=".github/readme-img/badges/tauri.svg" alt="Tauri 2"></a>
   <a href="#сборка"><img src=".github/readme-img/badges/rust.svg" alt="Rust 1.88+"></a>
@@ -50,7 +50,7 @@
 
 Во время диктовки можно переключаться между окнами. Перед вставкой Voice Dictator ждёт до секунды, пока фокус вернётся в исходное поле.
 
-Если фокус не вернулся в исходное поле или буфер обмена нельзя восстановить, Voice Dictator покажет текст и причину в отдельном окне. Для полей пароля автовставка отключена.
+Если фокус не вернулся в исходное поле или буфер обмена недоступен, Voice Dictator покажет текст и причину в отдельном окне. Для полей пароля автовставка отключена.
 
 В Windows Terminal и классической консоли Voice Dictator объединяет абзацы в одну строку и вставляет её без нажатия Enter. Если в тексте есть табуляция или другие управляющие символы, откроется окно результата. В редакторах и окне результата абзацы сохраняются.
 
@@ -187,9 +187,11 @@ Voice Dictator может разбить запись длиннее 30 секу
 <details>
 <summary><strong>Буфер обмена и поддержка платформ</strong></summary>
 
-В Windows Voice Dictator временно помещает текст в буфер обмена. После вставки приложение вернёт прежнее содержимое, если за это время вы не скопировали что-то ещё.
+В Windows при автовставке текст диктовки заменяет содержимое буфера обмена независимо от формата. Текст остаётся в буфере для повторной вставки через `Ctrl+V`.
 
-Приложение может восстановить текст, HTML, RTF, DIB, DIBV5 и PNG. Если в буфере файлы или данные неизвестного формата, Voice Dictator предложит скопировать текст вручную. В macOS и Linux X11 автовставка пока недоступна.
+Если журнал буфера обмена (`Win+V`) включён, его ведёт Windows. Voice Dictator не очищает журнал и не меняет его настройки.
+
+В macOS и Linux X11 автовставка пока недоступна.
 
 </details>
 
@@ -205,7 +207,7 @@ npm ci
 .\build.bat
 ```
 
-[build.bat](build.bat) берёт версию из [tauri.conf.json](src-tauri/tauri.conf.json). Готовый файл – `dist/Voice Dictator-0.2.1-win-x64-Portable.exe`. Если путь слишком длинный для MSBuild, укажите короткий абсолютный путь в `CARGO_TARGET_DIR`.
+[build.bat](build.bat) берёт версию из [tauri.conf.json](src-tauri/tauri.conf.json). Готовый файл – `dist/Voice Dictator-0.2.2-win-x64-Portable.exe`. Если путь слишком длинный для MSBuild, укажите короткий абсолютный путь в `CARGO_TARGET_DIR`.
 
 </details>
 

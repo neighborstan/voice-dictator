@@ -195,7 +195,7 @@ impl PipelineState {
             .is_some_and(|active| active.quit_requested)
     }
 
-    /// Quit во время вставки сначала даёт исполнителю вернуть буфер.
+    /// При выходе дожидаемся завершения доставки, даже если отмена уже невозможна.
     pub(crate) fn quit_after_delivery(&self) -> bool {
         let mut active = self.processing.lock().expect("processing mutex poisoned");
         let Some(active) = active.as_mut() else {
@@ -206,7 +206,7 @@ impl PipelineState {
         true
     }
 
-    /// Во время вставки нельзя прерывать задачу с временной записью в буфере.
+    /// Исполнитель принимает отмену до начала записи в буфер или показа результата.
     pub(crate) fn cancel_delivery(&self) {
         if let Some(active) = self
             .processing
@@ -634,7 +634,7 @@ async fn run_pipeline<R: Runtime>(
     } = outcome
     {
         // До подтверждения перехода в Pasting задачу можно прервать целиком.
-        // После него за отмену и очистку отвечает сам исполнитель вставки.
+        // После него отмену обрабатывает сам исполнитель доставки.
         if post_if_current(&app, &session, |app| {
             dispatch_pipeline_event(app, AppEvent::EnhancementDone);
         })
@@ -727,7 +727,7 @@ async fn run_pipeline<R: Runtime>(
 }
 
 /// Для ручного просмотра не нужны ни исходное поле, ни доступ к буферу.
-/// Отмена допустима вплоть до первой команды ввода или показа результата.
+/// Отмена допустима до начала замены содержимого буфера или показа результата.
 fn deliver<T>(
     destination: Destination<T>,
     mut payload: ResultPayload,
@@ -767,13 +767,6 @@ fn delivery_outcome(
         PasteStatus::Pasted => DeliveryOutcome::PasteSent,
         PasteStatus::ClipboardOnly => DeliveryOutcome::ClipboardOnly,
         PasteStatus::Cancelled => DeliveryOutcome::Cancelled,
-        PasteStatus::RestoreFailed { needs_result } => {
-            if needs_result && gate.commit() && !show(FallbackReason::RestoreFailed) {
-                DeliveryOutcome::RestoreAndResultFailed
-            } else {
-                DeliveryOutcome::RestoreFailed
-            }
-        }
         PasteStatus::ResultWindow(reason) => {
             if !gate.commit() {
                 DeliveryOutcome::Cancelled
@@ -885,13 +878,13 @@ mod tests {
         state.cancel_delivery();
         assert!(!state.can_cancel_delivery());
         assert!(next.delivery.cancelled());
-        assert!(state.is_current(&next), "keep the session until cleanup");
+        assert!(state.is_current(&next), "keep the session until PasteDone");
         assert!(!state.finish_processing());
         assert!(!state.is_current(&next));
     }
 
     #[test]
-    fn quit_during_paste_should_wait_for_cleanup_even_after_input_started() {
+    fn quit_during_paste_should_wait_for_delivery_even_after_clipboard_write_started() {
         let state = PipelineState::new();
         assert!(!state.quit_after_delivery());
         for committed in [false, true] {
@@ -913,30 +906,30 @@ mod tests {
     }
 
     #[test]
-    fn failed_restore_should_offer_result_unless_cancelled() {
-        let status = PasteStatus::RestoreFailed { needs_result: true };
-        for shown in [true, false] {
+    fn clipboard_failure_after_write_started_still_offers_result_on_late_cancel() {
+        for (shown, expected) in [
+            (true, DeliveryOutcome::ResultShown),
+            (false, DeliveryOutcome::ResultFailed),
+        ] {
             let gate = paste::DeliveryGate::default();
-            let outcome = delivery_outcome(status.clone(), &gate, |reason| {
-                assert_eq!(reason, FallbackReason::RestoreFailed);
-                shown
-            });
-            assert_eq!(
-                outcome,
-                if shown {
-                    DeliveryOutcome::RestoreFailed
-                } else {
-                    DeliveryOutcome::RestoreAndResultFailed
-                }
+            let outcome = deliver(
+                Origin::Hotkey.destination(|| ()),
+                result_for_delivery(),
+                &gate,
+                |_, _| {
+                    // Начало записи фиксируется непосредственно перед очисткой буфера.
+                    assert!(gate.commit());
+                    gate.cancel();
+                    PasteStatus::ResultWindow(FallbackReason::ClipboardUnavailable)
+                },
+                |payload| {
+                    assert_eq!(payload.reason, Some(FallbackReason::ClipboardUnavailable));
+                    assert_eq!(payload.preferred(), "Edited.");
+                    shown
+                },
             );
-            assert!(!gate.can_cancel());
+            assert_eq!(outcome, expected);
         }
-        let gate = paste::DeliveryGate::default();
-        gate.cancel();
-        assert_eq!(
-            delivery_outcome(status, &gate, |_| panic!("cancelled")),
-            DeliveryOutcome::RestoreFailed
-        );
     }
 
     #[test]
@@ -961,12 +954,6 @@ mod tests {
         for (status, expected) in [
             (PasteStatus::Pasted, DeliveryOutcome::PasteSent),
             (PasteStatus::ClipboardOnly, DeliveryOutcome::ClipboardOnly),
-            (
-                PasteStatus::RestoreFailed {
-                    needs_result: false,
-                },
-                DeliveryOutcome::RestoreFailed,
-            ),
             (PasteStatus::Cancelled, DeliveryOutcome::Cancelled),
         ] {
             assert_eq!(

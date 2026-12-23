@@ -1,6 +1,6 @@
 [package]
 name = "voice-dictator"
-version = "0.2.1"
+version = "0.2.2"
 description = "Tray-first desktop app for voice dictation"
 authors = ["neighbor"]
 edition = "2021"

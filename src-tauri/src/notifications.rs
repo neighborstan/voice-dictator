@@ -167,8 +167,6 @@ pub(crate) enum DeliveryOutcome {
     ResultShown,
     ResultFailed,
     Cancelled,
-    RestoreFailed,
-    RestoreAndResultFailed,
 }
 
 // Idle сам по себе ничего не говорит об исходе диктовки.
@@ -252,9 +250,7 @@ pub(crate) fn delivery_issue(
 ) -> Option<DictationIssue> {
     match outcome {
         DeliveryOutcome::Cancelled => None,
-        DeliveryOutcome::ResultFailed
-        | DeliveryOutcome::RestoreFailed
-        | DeliveryOutcome::RestoreAndResultFailed => delivery_message(outcome, true)
+        DeliveryOutcome::ResultFailed => delivery_message(outcome, true)
             .map(|(_, body)| DictationIssue::local("Text delivery error", body)),
         _ => warning.map(|error| DictationIssue::api("Text enhancement failed", error)),
     }
@@ -301,14 +297,6 @@ fn delivery_fallback(
         DeliveryOutcome::ResultFailed => Stage::Error {
             title: "Could not open Result",
             hint: "See the tray for details",
-        },
-        DeliveryOutcome::RestoreFailed => Stage::Error {
-            title: "Clipboard restore failed",
-            hint: "Check your clipboard",
-        },
-        DeliveryOutcome::RestoreAndResultFailed => Stage::Error {
-            title: "Clipboard restore failed",
-            hint: "Could not open Result",
         },
     };
     (!show(stage)).then_some(message)
@@ -380,10 +368,6 @@ fn delivery_message(outcome: DeliveryOutcome, show: bool) -> Option<(&'static st
         DeliveryOutcome::ResultShown => Some((TITLE, "Copy from the result window")),
         DeliveryOutcome::ResultFailed => Some((ERROR_TITLE, "Could not show the result")),
         DeliveryOutcome::Cancelled => show.then_some((TITLE, "Cancelled")),
-        DeliveryOutcome::RestoreFailed => Some((ERROR_TITLE, "Check your clipboard")),
-        DeliveryOutcome::RestoreAndResultFailed => {
-            Some((ERROR_TITLE, "Could not restore clipboard or show result"))
-        }
     }
 }
 
@@ -506,22 +490,16 @@ mod tests {
             Some((TITLE, "Cancelled".to_owned()))
         );
 
-        for outcome in [
-            DeliveryOutcome::ResultFailed,
-            DeliveryOutcome::RestoreFailed,
-            DeliveryOutcome::RestoreAndResultFailed,
-        ] {
-            let issue = delivery_issue(outcome, warning).unwrap();
-            assert_eq!(issue.title, "Text delivery error");
-            assert_eq!(issue.action, None);
-            let (_, expected) = delivery_message(outcome, true).unwrap();
-            assert_eq!(issue.detail, expected);
-            for show in [false, true] {
-                assert_eq!(
-                    result_message(outcome, show, Some(&issue), false),
-                    Some((ERROR_TITLE, expected.to_owned()))
-                );
-            }
+        let failed = DeliveryOutcome::ResultFailed;
+        let issue = delivery_issue(failed, warning).unwrap();
+        assert_eq!(issue.title, "Text delivery error");
+        assert_eq!(issue.action, None);
+        assert_eq!(issue.detail, "Could not show the result");
+        for show in [false, true] {
+            assert_eq!(
+                result_message(failed, show, Some(&issue), false),
+                Some((ERROR_TITLE, issue.detail.clone()))
+            );
         }
     }
 
@@ -533,7 +511,7 @@ mod tests {
             sent,
             DeliveryOutcome::ResultShown,
             DeliveryOutcome::ClipboardOnly,
-            DeliveryOutcome::RestoreFailed,
+            DeliveryOutcome::ResultFailed,
         ] {
             for warning in [None, Some(ApiError::Network)] {
                 let issue = delivery_issue(outcome, warning);
@@ -650,16 +628,6 @@ mod tests {
                 DeliveryOutcome::ResultFailed,
                 ERROR_TITLE,
                 "Could not show the result",
-            ),
-            (
-                DeliveryOutcome::RestoreFailed,
-                ERROR_TITLE,
-                "Check your clipboard",
-            ),
-            (
-                DeliveryOutcome::RestoreAndResultFailed,
-                ERROR_TITLE,
-                "Could not restore clipboard or show result",
             ),
         ];
         for (outcome, title, body) in cases {

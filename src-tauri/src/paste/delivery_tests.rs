@@ -8,7 +8,7 @@ enum Step {
     BeforeWrite,
     WaitingForInput,
     ModifierDown,
-    WaitingForRestore,
+    AfterPaste,
 }
 
 struct Fake<'a> {
@@ -21,7 +21,7 @@ struct Fake<'a> {
     keys: Cell<usize>,
     commits: Cell<usize>,
     input_error: Cell<bool>,
-    restore_error: Cell<bool>,
+    write_error: Cell<Option<FallbackReason>>,
     step: &'a dyn Fn(Step, &Fake<'_>),
 }
 
@@ -37,7 +37,7 @@ impl<'a> Fake<'a> {
             keys: Cell::new(0),
             commits: Cell::new(0),
             input_error: Cell::new(false),
-            restore_error: Cell::new(false),
+            write_error: Cell::new(None),
             step,
         }
     }
@@ -60,7 +60,7 @@ impl<'a> Fake<'a> {
 }
 
 impl Desktop for Fake<'_> {
-    type Lease = (u32, &'static str);
+    type Lease = u32;
 
     fn focused(&self) -> FocusCheck<FieldKind> {
         self.focus
@@ -72,43 +72,25 @@ impl Desktop for Fake<'_> {
     fn write(
         &self,
         text: &str,
-        can_write: impl FnOnce() -> FocusCheck,
+        begin_write: impl FnOnce() -> FocusCheck,
     ) -> WriteOutcome<Self::Lease> {
         (self.step)(Step::BeforeWrite, self);
-        if let Err(reason) = can_write() {
-            return Ok(Err(reason));
+        if let Some(reason) = self.write_error.get() {
+            return Err(reason);
         }
-        let previous = self.clipboard.get();
+        begin_write()?;
+        assert!(!self.gate.can_cancel());
         assert_eq!(text, self.expected_write);
         self.copy(self.expected_write);
-        Ok(Ok((self.revision.get(), previous)))
-    }
-
-    fn had_contents(&self, lease: &Self::Lease) -> bool {
-        !lease.1.is_empty()
+        Ok(self.revision.get())
     }
 
     fn owns(&self, lease: &Self::Lease) -> bool {
-        lease.0 == self.revision.get()
+        *lease == self.revision.get()
     }
 
-    fn restore(&self, lease: &mut Self::Lease) -> Result<bool> {
-        if !self.owns(lease) {
-            return Ok(false);
-        }
-        if self.restore_error.get() {
-            return Err(PasteError::ClipboardWrite("fake".into()));
-        }
-        self.copy(lease.1);
-        Ok(true)
-    }
-
-    fn send(
-        &self,
-        begin: impl FnOnce() -> bool,
-        still_safe: impl FnOnce() -> bool,
-    ) -> Result<bool> {
-        if !begin() {
+    fn send(&self, still_safe: impl Fn() -> bool) -> Result<bool> {
+        if !still_safe() {
             return Ok(false);
         }
         self.keys.set(1);
@@ -120,6 +102,7 @@ impl Desktop for Fake<'_> {
             return Ok(false);
         }
         self.keys.set(2);
+        (self.step)(Step::AfterPaste, self);
         Ok(true)
     }
 
@@ -127,7 +110,6 @@ impl Desktop for Fake<'_> {
         let step = match duration.as_millis() as u64 {
             FOCUS_POLL_MS => Step::WaitingForFocus,
             PRE_PASTE_DELAY_MS => Step::WaitingForInput,
-            RESTORE_DELAY_MS => Step::WaitingForRestore,
             _ => panic!("unexpected delay"),
         };
         (self.step)(step, self);
@@ -149,12 +131,13 @@ fn only_terminal_paste_joins_paragraphs_and_preserves_inline_spacing() {
         desk.expected_write = expected;
         assert_eq!(desk.run_with(text), PasteStatus::Pasted);
         assert_eq!((desk.commits.get(), desk.keys.get()), (1, 2));
-        assert_eq!(desk.clipboard.get(), "original");
+        assert_eq!(desk.clipboard.get(), expected);
+        assert_eq!(desk.revision.get(), 1);
     }
 }
 
 #[test]
-fn failed_terminal_input_never_leaves_a_flattened_copy_for_manual_paste() {
+fn failed_terminal_input_shows_original_when_the_clipboard_is_flattened() {
     let mut desk = Fake::new(&|_, _| {});
     desk.kind = FieldKind::Terminal;
     desk.expected_write = "One. Two.";
@@ -164,7 +147,7 @@ fn failed_terminal_input_never_leaves_a_flattened_copy_for_manual_paste() {
         desk.run_with("One.\n\nTwo."),
         PasteStatus::ResultWindow(FallbackReason::InputFailed)
     );
-    assert_eq!(desk.clipboard.get(), "");
+    assert_eq!(desk.clipboard.get(), "One. Two.");
 }
 
 #[test]
@@ -192,12 +175,12 @@ fn terminal_review_rejects_controls_before_trimming_or_writing() {
 }
 
 #[test]
-fn one_terminal_paste_restores_clipboard_and_respects_cancellation() {
+fn one_terminal_paste_keeps_dictation_and_respects_cancellation() {
     let mut desk = Fake::new(&|_, _| {});
     desk.kind = FieldKind::Terminal;
     assert_eq!(desk.run(), PasteStatus::Pasted);
     assert_eq!((desk.commits.get(), desk.keys.get()), (1, 2));
-    assert_eq!(desk.clipboard.get(), "original");
+    assert_eq!(desk.clipboard.get(), "dictation");
     let paragraph = "  Длинная фраза. Ещё одно предложение. ".repeat(100);
     assert_eq!(
         FieldKind::Terminal.prepare_text(&paragraph).unwrap(),
@@ -212,39 +195,26 @@ fn one_terminal_paste_restores_clipboard_and_respects_cancellation() {
 }
 
 #[test]
-fn cancel_during_preparation_prevents_input_and_restores_only_our_copy() {
-    for cancel_at in [Step::BeforeWrite, Step::WaitingForInput] {
-        let hook = |step, desk: &Fake<'_>| {
-            if step == cancel_at {
-                desk.gate.cancel();
-            }
-        };
-        let desk = Fake::new(&hook);
-        assert_eq!(desk.run(), PasteStatus::Cancelled);
-        assert_eq!(desk.commits.get(), 0);
-        assert_eq!(desk.keys.get(), 0);
-        assert_eq!(desk.clipboard.get(), "original");
-        assert_eq!(
-            desk.revision.get(),
-            if cancel_at == Step::BeforeWrite { 0 } else { 2 }
-        );
-    }
-
+fn cancel_before_replacement_preserves_the_original() {
     let desk = Fake::new(&|step, desk| {
-        if step == Step::WaitingForInput {
-            desk.copy("user");
-            desk.gate.cancel();
-        }
+        assert_eq!(step, Step::BeforeWrite);
+        desk.gate.cancel();
     });
     assert_eq!(desk.run(), PasteStatus::Cancelled);
+    assert_eq!(desk.commits.get(), 0);
     assert_eq!(desk.keys.get(), 0);
-    assert_eq!(desk.clipboard.get(), "user");
+    assert_eq!(desk.clipboard.get(), "original");
+    assert_eq!(desk.revision.get(), 0);
 }
 
 #[test]
-fn late_cancel_finishes_exactly_one_paste_and_restores_the_original() {
+fn cancellation_after_publication_does_not_roll_back_or_repeat_the_paste() {
     let desk = Fake::new(&|step, desk| {
-        if matches!(step, Step::ModifierDown | Step::WaitingForRestore) {
+        if matches!(
+            step,
+            Step::WaitingForInput | Step::ModifierDown | Step::AfterPaste
+        ) {
+            assert_eq!(desk.commits.get(), 1);
             desk.gate.cancel();
             assert!(!desk.gate.cancelled());
             assert_eq!(desk.clipboard.get(), "dictation");
@@ -253,7 +223,8 @@ fn late_cancel_finishes_exactly_one_paste_and_restores_the_original() {
     assert_eq!(desk.run(), PasteStatus::Pasted);
     assert_eq!(desk.commits.get(), 1);
     assert_eq!(desk.keys.get(), 2);
-    assert_eq!(desk.clipboard.get(), "original");
+    assert_eq!(desk.clipboard.get(), "dictation");
+    assert_eq!(desk.revision.get(), 1);
 }
 
 #[test]
@@ -274,7 +245,7 @@ fn return_to_original_field_can_succeed_before_clipboard_preparation() {
     assert_eq!(desk.run(), PasteStatus::Pasted);
     assert_eq!(checks.get(), 3);
     assert_eq!(desk.commits.get(), 1);
-    assert_eq!(desk.clipboard.get(), "original");
+    assert_eq!(desk.clipboard.get(), "dictation");
 }
 
 #[test]
@@ -291,7 +262,7 @@ fn cancel_during_focus_wait_never_writes_or_retries_input() {
 }
 
 #[test]
-fn focus_change_suppresses_the_next_key_and_keeps_the_old_clipboard() {
+fn focus_change_suppresses_the_next_key_without_rewriting_the_clipboard() {
     let missing = Fake::new(&|step, _| assert_eq!(step, Step::WaitingForFocus));
     missing.focus.set(false);
     assert_eq!(
@@ -313,12 +284,21 @@ fn focus_change_suppresses_the_next_key_and_keeps_the_old_clipboard() {
             desk.keys.get(),
             usize::from(changed_at == Step::ModifierDown)
         );
-        assert_eq!(desk.clipboard.get(), "original");
+        let before_write = changed_at == Step::BeforeWrite;
+        assert_eq!(
+            desk.clipboard.get(),
+            if before_write {
+                "original"
+            } else {
+                "dictation"
+            }
+        );
+        assert_eq!(desk.revision.get(), u32::from(!before_write));
     }
 }
 
 #[test]
-fn even_an_identical_new_copy_prevents_the_next_key_and_is_not_restored_over() {
+fn even_an_identical_new_copy_prevents_the_next_key_and_is_not_overwritten() {
     for (changed_at, keys, outcome) in [
         (
             Step::WaitingForInput,
@@ -330,35 +310,33 @@ fn even_an_identical_new_copy_prevents_the_next_key_and_is_not_restored_over() {
             1,
             PasteStatus::ResultWindow(FallbackReason::ClipboardChanged),
         ),
-        (Step::WaitingForRestore, 2, PasteStatus::Pasted),
+        (Step::AfterPaste, 2, PasteStatus::Pasted),
     ] {
-        let hook = |step, desk: &Fake<'_>| {
-            if step == changed_at {
-                desk.copy("dictation");
-            }
-        };
-        let desk = Fake::new(&hook);
-        assert_eq!(desk.run(), outcome);
-        assert_eq!(desk.keys.get(), keys);
-        assert_eq!(desk.clipboard.get(), "dictation");
+        for copied in ["dictation", "new user text"] {
+            let hook = |step, desk: &Fake<'_>| {
+                if step == changed_at {
+                    desk.copy(copied);
+                }
+            };
+            let desk = Fake::new(&hook);
+            assert_eq!(desk.run(), outcome);
+            assert_eq!(desk.keys.get(), keys);
+            assert_eq!(desk.clipboard.get(), copied);
+            assert_eq!(desk.revision.get(), 2);
+        }
     }
 }
 
 #[test]
 fn failed_input_only_offers_manual_paste_when_the_result_is_still_available() {
-    let owned = Fake::new(&|_, _| {});
-    owned.clipboard.set("");
-    owned.input_error.set(true);
-    assert_eq!(owned.run(), PasteStatus::ClipboardOnly);
-    assert_eq!(owned.clipboard.get(), "dictation");
-
-    let saved = Fake::new(&|_, _| {});
-    saved.input_error.set(true);
-    assert_eq!(
-        saved.run(),
-        PasteStatus::ResultWindow(FallbackReason::InputFailed)
-    );
-    assert_eq!(saved.clipboard.get(), "original");
+    for old in ["", "original"] {
+        let owned = Fake::new(&|_, _| {});
+        owned.clipboard.set(old);
+        owned.input_error.set(true);
+        assert_eq!(owned.run(), PasteStatus::ClipboardOnly);
+        assert_eq!(owned.clipboard.get(), "dictation");
+        assert_eq!(owned.revision.get(), 1);
+    }
 
     let changed = Fake::new(&|step, desk| {
         if step == Step::ModifierDown {
@@ -374,29 +352,16 @@ fn failed_input_only_offers_manual_paste_when_the_result_is_still_available() {
 }
 
 #[test]
-fn failed_restore_does_not_report_success() {
-    let desk = Fake::new(&|_, _| {});
-    desk.restore_error.set(true);
-    assert_eq!(
-        desk.run(),
-        PasteStatus::RestoreFailed {
-            needs_result: false
-        }
-    );
-    assert_eq!(desk.keys.get(), 2);
-}
-
-#[test]
-fn failed_restore_after_focus_change_should_keep_the_text_available() {
-    let desk = Fake::new(&|step, desk| {
-        if step == Step::WaitingForInput {
-            desk.focus.set(false);
-        }
-    });
-    desk.restore_error.set(true);
-    assert_eq!(
-        desk.run(),
-        PasteStatus::RestoreFailed { needs_result: true }
-    );
-    assert_eq!(desk.keys.get(), 0);
+fn write_failures_offer_result_without_sending_keys() {
+    for reason in [
+        FallbackReason::ClipboardBusy,
+        FallbackReason::ClipboardChanged,
+        FallbackReason::ClipboardUnavailable,
+    ] {
+        let desk = Fake::new(&|step, _| assert_eq!(step, Step::BeforeWrite));
+        desk.write_error.set(Some(reason));
+        assert_eq!(desk.run(), PasteStatus::ResultWindow(reason));
+        assert_eq!((desk.commits.get(), desk.keys.get()), (0, 0));
+        assert_eq!(desk.clipboard.get(), "original");
+    }
 }
