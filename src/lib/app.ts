@@ -115,11 +115,12 @@ function persist(operation: () => Promise<AppConfig>) {
   return task;
 }
 
-export function saveConfig(patch: Partial<AppConfig>): Promise<void> {
+export function saveConfig(patch: Partial<AppConfig>, autostart?: boolean): Promise<void> {
   return persist(() => {
     const applied = get(config);
     const updatedConfig = { ...applied, ...patch, ui_language: applied.ui_language, theme: applied.theme };
-    return invoke<AppConfig>("save_config", { updatedConfig });
+    const args = autostart === undefined ? { updatedConfig } : { updatedConfig, autostart };
+    return invoke<AppConfig>("save_config", args);
   });
 }
 
@@ -238,6 +239,9 @@ export function errorText(error: unknown, language: Language = get(config).ui_la
   const code = text.match(/HTTP \d{3}/)?.[0];
   const http = code ? " (" + code + ")" : "";
   const messages: [RegExp, string, string][] = [
+    [/^Could not change Windows startup/, "Не удалось изменить автозагрузку", "Could not change Windows startup"],
+    [/^Windows startup shortcut is occupied/, "Имя ярлыка в автозагрузке занято", "Startup shortcut name already in use"],
+    [/^Could not restore Windows startup$/, "Не удалось восстановить автозагрузку", "Could not restore Windows startup"],
     [/could not register|already in use/i, "Сочетание занято или недоступно", "Shortcut unavailable or already in use"],
     [/release the current/i, "Отпустите прежнее сочетание", "Release the current shortcut"],
     [/during dictation/i, "Дождитесь завершения диктовки", "Wait for dictation to finish"],

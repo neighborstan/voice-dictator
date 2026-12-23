@@ -171,7 +171,7 @@ button.icon {
 [data-item="notice"], [data-page="notifications"] { --tone: var(--yellow); }
 [data-item="edit"], [data-page="api"] { --tone: var(--lilac); }
 [data-item="limit"], [data-item="llm"] { --tone: var(--pink); }
-[data-item="hotkey"], [data-item="stt"] { --tone: var(--blue); }
+[data-item="hotkey"], [data-item="stt"], [data-item="autostart"] { --tone: var(--blue); }
 :is(.nav, .ic) .vd-symbol:is([data-glyph="mic"], [data-glyph="sliders"], [data-glyph="bell"],
   [data-glyph="sparkle"], [data-glyph="mouse"], [data-glyph="timer"]) {
   fill: color-mix(in srgb, currentColor 18%, transparent);

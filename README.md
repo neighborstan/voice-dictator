@@ -1,7 +1,7 @@
 <h1 align="center"><img src="static/rhythm.svg" width="36" height="36" align="top" alt=""> Voice Dictator</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src=".github/readme-img/badges/version.svg" alt="Версия 0.2.2"></a>
+  <a href="CHANGELOG.md"><img src=".github/readme-img/badges/version.svg" alt="Версия 0.2.3"></a>
   <a href="#быстрый-старт"><img src=".github/readme-img/badges/platform.svg" alt="Windows x64"></a>
   <a href="src-tauri/tauri.conf.json"><img src=".github/readme-img/badges/tauri.svg" alt="Tauri 2"></a>
   <a href="#сборка"><img src=".github/readme-img/badges/rust.svg" alt="Rust 1.88+"></a>
@@ -74,11 +74,15 @@
 </details>
 
 <details>
-<summary><strong>Трей и уведомления</strong></summary>
+<summary><strong>Трей, автозагрузка и уведомления</strong></summary>
 
 Когда ключ уже сохранён, Voice Dictator запускается в трее. Закрытие главного окна не прерывает запись. Из меню трея можно остановить диктовку, открыть настройки или выйти из приложения.
 
-Индикатор с таймером и этапами обработки можно отключить в разделе **Уведомления**. Ошибки и подсказки для ручной вставки останутся.
+В разделе **Общие** можно включить запуск при входе в Windows и отключить индикатор диктовки. Ошибки и подсказки для ручной вставки останутся.
+
+По умолчанию автозагрузка выключена. При включении Voice Dictator создаёт ярлык в папке автозагрузки текущего пользователя, при отключении или сбросе настроек удаляет его.
+
+Чтобы сменить копию в автозагрузке, выйдите из приложения через трей, откройте нужный EXE и включите автозагрузку в его настройках.
 
 <p align="center">
   <a href=".github/readme-img/vd_tray.gif"><img src=".github/readme-img/vd_tray.gif" width="916" alt="Управление записью из меню трея и просмотр результата в главном окне"></a>
@@ -207,7 +211,7 @@ npm ci
 .\build.bat
 ```
 
-[build.bat](build.bat) берёт версию из [tauri.conf.json](src-tauri/tauri.conf.json). Готовый файл – `dist/Voice Dictator-0.2.2-win-x64-Portable.exe`. Если путь слишком длинный для MSBuild, укажите короткий абсолютный путь в `CARGO_TARGET_DIR`.
+[build.bat](build.bat) берёт версию из [tauri.conf.json](src-tauri/tauri.conf.json). Готовый файл – `dist/Voice Dictator-0.2.3-win-x64-Portable.exe`. Если путь слишком длинный для MSBuild, укажите короткий абсолютный путь в `CARGO_TARGET_DIR`.
 
 </details>
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { get } from "svelte/store";
+  import { invoke } from "@tauri-apps/api/core";
   import {
     config, errorText, resetConfig, saveConfig, section, session, shortcutOpen, type AppConfig,
   } from "$lib/app";
@@ -14,6 +15,7 @@
   import Toast from "../routes/indicator/Toast.svelte";
 
   type Toggle = "vad_auto_stop" | "vad_trim_silence" | "show_notifications";
+  type Autostart = "enabled" | "disabled" | "other" | "conflict" | "unavailable" | "unsupported";
   type Model = "stt_model" | "enhance_model";
   type Seconds = "max_recording_duration_sec" | "vad_silence_threshold_sec";
   type Field = Model | Seconds;
@@ -31,6 +33,21 @@
   let revealed = $state<Field | null>(null);
   let failure = $state<unknown>(null);
   let saved = $state(false);
+  let autostart = $state<Autostart>("unsupported");
+  let autostartDraft = $state<boolean>();
+  let checking = $state(false);
+  let request = 0;
+  const canChangeAutostart = $derived(!checking && ["enabled", "disabled", "other"].includes(autostart));
+  const dirty = $derived(autostartDraft !== undefined || Object.keys(changes).length > 0);
+  const autostartHint = $derived.by(() => {
+    if (autostart === "other") {
+      if (autostartDraft) return ru ? "Эта копия заменит другую в автозагрузке" : "This copy will replace the other at sign-in";
+      return ru ? "В автозагрузке другая копия · Включите для замены" : "Another copy starts at sign-in · Turn on to replace it";
+    }
+    if (autostart === "conflict") return ru ? "Имя ярлыка в автозагрузке занято" : "Startup shortcut name already in use";
+    if (autostart === "unavailable") return ru ? "Не удалось проверить автозагрузку" : "Could not check Windows startup";
+    return "";
+  });
   const errors = $derived({
     max_recording_duration_sec: ru ? "Укажите целое число от 10 до 120 секунд" : "Enter a whole number from 10 to 120 seconds",
     vad_silence_threshold_sec: ru ? "Укажите от 1 до 30 секунд" : "Enter between 1 and 30 seconds",
@@ -38,13 +55,42 @@
     enhance_model: ru ? "Укажите модель правки" : "Enter an editing model",
   });
 
-  function change<K extends keyof AppConfig>(field: K, value: AppConfig[K]) {
-    if (value === $config[field]) delete changes[field];
-    else changes[field] = value;
+  async function refreshAutostart() {
+    const revision = ++request;
+    checking = true;
+    const state = await invoke<Autostart>("get_autostart").catch(() => "unavailable" as const);
+    if (revision !== request) return;
+    // An external change may have replaced the shortcut with a different copy.
+    if (state !== autostart) autostartDraft = undefined;
+    autostart = state;
+    checking = false;
+  }
+
+  $effect(() => {
+    if ($section !== "notifications" || $shortcutOpen) return;
+    void refreshAutostart();
+    const onFocus = () => { if (!pending) void refreshAutostart(); };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  });
+
+  function clearFeedback() {
     invalid = null;
     failure = null;
     saved = false;
     confirmReset = false;
+  }
+
+  function change<K extends keyof AppConfig>(field: K, value: AppConfig[K]) {
+    if (value === $config[field]) delete changes[field];
+    else changes[field] = value;
+    clearFeedback();
+  }
+
+  function changeToggle(field: Toggle | "autostart", value: boolean) {
+    if (field !== "autostart") return change(field, value);
+    autostartDraft = value === (autostart === "enabled") ? undefined : value;
+    clearFeedback();
   }
 
   function invalidField(): Field | null {
@@ -74,23 +120,27 @@
     }
 
     const current = $section;
+    const write = reset || dirty;
     pending = true;
     try {
       if (reset) {
         await resetConfig();
         saved = true;
-      } else if (Object.keys(changes).length) {
+      } else if (dirty) {
         const patch = $state.snapshot(changes);
         if (patch.stt_model) patch.stt_model = patch.stt_model.trim();
         if (patch.enhance_model) patch.enhance_model = patch.enhance_model.trim();
-        await saveConfig(patch);
+        await saveConfig(patch, autostartDraft);
       }
       changes = {};
+      autostartDraft = undefined;
       revealed = null;
       if (!reset && current === $section) $section = "home";
     } catch (error) {
+      if (String(error).includes("Windows startup")) autostartDraft = undefined;
       failure = error;
     } finally {
+      if (write && $section === "notifications") void refreshAutostart();
       pending = false;
     }
   }
@@ -118,13 +168,15 @@
   });
 </script>
 
-{#snippet toggle(field: Toggle, name: string, icon: string, label: string, detail = "")}
+{#snippet toggle(field: Toggle | "autostart", name: string, icon: string, label: string, detail = "")}
   <div class="item" data-item={name}>
     <span class="ic"><Icon name={icon} /></span>
     <label class="item-label" for={field}>{label}{#if detail}<span class="minor">{detail}</span>{/if}</label>
     <label class="toggle">
-      <input id={field} type="checkbox" role="switch" checked={draft[field]} {disabled}
-        onchange={(e) => change(field, e.currentTarget.checked)} />
+      <input id={field} type="checkbox" role="switch"
+        checked={field === "autostart" ? autostartDraft ?? autostart === "enabled" : draft[field]}
+        disabled={disabled || (field === "autostart" && !canChangeAutostart)}
+        onchange={(e) => changeToggle(field, e.currentTarget.checked)} />
     </label>
   </div>
 {/snippet}
@@ -215,6 +267,9 @@
       </div>
     {:else if $section === "notifications"}
       <div class="rows">
+        {#if autostart !== "unsupported"}
+          {@render toggle("autostart", "autostart", "signin", ru ? "Запускать при входе в Windows" : "Start when I sign in to Windows", autostartHint)}
+        {/if}
         {@render toggle("show_notifications", "notice", "bell", ru ? "Индикатор диктовки" : "Dictation indicator",
           ru ? "Время записи и этапы обработки" : "Recording time and processing steps")}
         <div class="preview">
@@ -260,10 +315,10 @@
             <Icon name="reset" size={16} />{ru ? "Сбросить настройки" : "Reset settings"}
           </button>
           <div class="pair">
-            <button class="action primary" disabled={pending} onclick={() => apply()}>
+            <button class="action primary" disabled={pending || (checking && autostartDraft !== undefined)} onclick={() => apply()}>
               <Icon name="check" size={16} />
               {#if pending}{ru ? "Сохранение…" : "Saving…"}
-              {:else if Object.keys(changes).length}{ru ? "Сохранить" : "Save"}
+              {:else if dirty}{ru ? "Сохранить" : "Save"}
               {:else}{ru ? "Готово" : "Done"}{/if}
             </button>
           </div>

@@ -17,7 +17,7 @@
     home: { icon: "mic", title: ru ? "Диктовка" : "Dictation" },
     record: { icon: "sliders", title: ru ? "Запись" : "Recording" },
     models: { icon: "lang", title: ru ? "Язык и модели" : "Speech & models" },
-    notifications: { icon: "bell", title: ru ? "Уведомления" : "Notifications" },
+    notifications: { icon: "gear", title: ru ? "Общие" : "General" },
     api: { icon: "key", title: ru ? "Подключение" : "Connection" },
   });
   const keyStatus = $derived({

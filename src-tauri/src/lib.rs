@@ -1,10 +1,14 @@
 mod api;
 mod audio;
+#[cfg(windows)]
+mod autostart;
 mod config;
 mod enhance;
 mod error;
 mod hotkey;
 mod indicator;
+#[cfg(windows)]
+mod instance;
 mod logging;
 mod notifications;
 mod paste;
@@ -35,6 +39,15 @@ fn get_config(
 ) -> Result<AppConfig, String> {
     workspace::require_content(&window)?;
     Ok(settings.current())
+}
+
+#[tauri::command]
+fn get_autostart(window: tauri::WebviewWindow) -> Result<&'static str, String> {
+    workspace::require_main(&window)?;
+    #[cfg(windows)]
+    return Ok(autostart::status());
+    #[cfg(not(windows))]
+    Ok("unsupported")
 }
 
 #[derive(serde::Serialize)]
@@ -76,20 +89,34 @@ async fn save_config(
     window: tauri::WebviewWindow,
     app: AppHandle,
     updated_config: serde_json::Value,
+    autostart: Option<bool>,
 ) -> Result<AppConfig, String> {
     workspace::require_main(&window)?;
-    apply_settings(app, config::settings::from_command(updated_config)?).await
+    apply_settings(
+        app,
+        config::settings::from_command(updated_config)?,
+        autostart,
+    )
+    .await
 }
 
 #[tauri::command]
 async fn reset_config(window: tauri::WebviewWindow, app: AppHandle) -> Result<AppConfig, String> {
     workspace::require_main(&window)?;
-    apply_settings(app, AppConfig::default()).await
+    apply_settings(app, AppConfig::default(), Some(false)).await
 }
 
 /// Операции выполняются целиком на главном потоке, как события клавиш
 /// и трея. Не ждём ответ плагина с блокировкой настроек в рабочем потоке.
-async fn apply_settings(app: AppHandle, mut desired: AppConfig) -> Result<AppConfig, String> {
+async fn apply_settings(
+    app: AppHandle,
+    mut desired: AppConfig,
+    autostart: Option<bool>,
+) -> Result<AppConfig, String> {
+    #[cfg(not(windows))]
+    if autostart == Some(true) {
+        return Err("Could not change Windows startup".into());
+    }
     let (send, receive) = tokio::sync::oneshot::channel();
     let handle = app.clone();
     app.run_on_main_thread(move || {
@@ -100,9 +127,15 @@ async fn apply_settings(app: AppHandle, mut desired: AppConfig) -> Result<AppCon
         let current = settings.current();
         desired.ui_language = current.ui_language;
         desired.theme = current.theme;
+        #[cfg(windows)]
+        let mut startup = autostart::Change::new(autostart);
         let result = settings.apply(&shared, &handle, desired, |config| {
+            #[cfg(windows)]
+            startup.apply_once()?;
             config::storage::save_config(config).map_err(|error| error.to_string())
         });
+        #[cfg(windows)]
+        let result = startup.finish(result);
         let _ = send.send(result.map(|warning| {
             if handle.state::<PipelineState>().last_issue()
                 == Some(notifications::DictationIssue::hotkey_unavailable())
@@ -338,9 +371,24 @@ fn handle_transition_side_effects<R: Runtime>(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let _instance = match instance::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return,
+        Err(error) => {
+            logging::init_logging();
+            tracing::error!(%error, "could not check for another running instance");
+            return;
+        }
+    };
     logging::init_logging();
 
     tracing::info!("VoiceDictator starting");
+
+    #[cfg(windows)]
+    let at_login = autostart::on_launch();
+    #[cfg(not(windows))]
+    let at_login = false;
 
     let config::storage::LoadedConfig {
         config: app_config,
@@ -378,6 +426,7 @@ pub fn run() {
             workspace::set_shortcut_capture,
             workspace::set_appearance,
             get_config,
+            get_autostart,
             get_feedback,
             save_config,
             reset_config,
@@ -399,18 +448,18 @@ pub fn run() {
             }
 
             check_saved_key(app.handle());
-            let missing = app.state::<KeyCheck>().status() == KeyStatus::Missing;
+            let needs_setup = !at_login && app.state::<KeyCheck>().status() == KeyStatus::Missing;
             if let Err(error) = app.state::<Settings>().register_initial(app.handle()) {
                 tracing::warn!(%error, "hotkey unavailable, use tray menu");
                 let issue = notifications::DictationIssue::hotkey_unavailable();
                 notifications::notify_issue(app.handle(), &issue);
                 pipeline::publish_issue(app.handle(), Some(issue));
-            } else if !missing && app.state::<Settings>().current().show_notifications {
+            } else if !needs_setup && app.state::<Settings>().current().show_notifications {
                 indicator::show(app.handle(), indicator::Stage::Startup);
             }
 
             tray::update_tray(app.handle(), AppState::Idle);
-            if missing {
+            if needs_setup {
                 open_connection(app.handle());
             }
 
