@@ -1,7 +1,7 @@
 <h1 align="center"><img src="static/rhythm.svg" width="36" height="36" align="top" alt=""> Voice Dictator</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src=".github/readme-img/badges/version.svg" alt="Версия 0.2.0"></a>
+  <a href="CHANGELOG.md"><img src=".github/readme-img/badges/version.svg" alt="Версия 0.2.1"></a>
   <a href="#быстрый-старт"><img src=".github/readme-img/badges/platform.svg" alt="Windows x64"></a>
   <a href="src-tauri/tauri.conf.json"><img src=".github/readme-img/badges/tauri.svg" alt="Tauri 2"></a>
   <a href="#сборка"><img src=".github/readme-img/badges/rust.svg" alt="Rust 1.88+"></a>
@@ -18,10 +18,11 @@
   <sub>Демонстрация на тестовых данных</sub>
 </p>
 
-
 ## Быстрый старт
 
-Для работы в Windows 10/11 x64 нужны WebView2, микрофон и доступ в интернет. [Сборка из исходников](#сборка).
+[Скачать для Windows x64](https://github.com/neighborstan/voice-dictator/releases/latest) · [Сборка из исходников](#сборка)
+
+Для работы в Windows 10/11 x64 нужны WebView2, микрофон и доступ в интернет.
 
 При первом запуске укажите [ключ API](https://platform.openai.com/settings/organization/api-keys) в разделе **OpenAI**. Сменить сочетание клавиш можно в разделах **Диктовка** и **Запись**.
 
@@ -50,6 +51,8 @@
 Во время диктовки можно переключаться между окнами. Перед вставкой Voice Dictator ждёт до секунды, пока фокус вернётся в исходное поле.
 
 Если фокус не вернулся в исходное поле или буфер обмена нельзя восстановить, Voice Dictator покажет текст и причину в отдельном окне. Для полей пароля автовставка отключена.
+
+В Windows Terminal и классической консоли Voice Dictator объединяет абзацы в одну строку и вставляет её без нажатия Enter. Если в тексте есть табуляция или другие управляющие символы, откроется окно результата. В редакторах и окне результата абзацы сохраняются.
 
 <p align="center">
   <a href=".github/readme-img/vd_focus.gif"><img src=".github/readme-img/vd_focus.gif" width="832" alt="После переключения между полями текст вставляется в исходное поле заметки"></a>
@@ -153,6 +156,15 @@ Voice Dictator проверяет ключ в фоне при запуске и 
 </details>
 
 <details>
+<summary><strong>Журнал приложения</strong></summary>
+
+В Windows журналы находятся в `%LOCALAPPDATA%\voicedictator\logs`. Имя файла – `voicedictator.log.ГГГГ-ММ-ДД`, дата по UTC.
+
+Если вместо автовставки открылось окно результата, найдите строку `manual paste required`. В поле `reason` указана причина отказа.
+
+</details>
+
+<details>
 <summary><strong>Отмена записи и обработки</strong></summary>
 
 Если отменить диктовку во время записи, аудио не отправится в OpenAI. Распознавание и правку можно прервать из меню трея. Начавшуюся вставку отменить нельзя.
@@ -193,7 +205,7 @@ npm ci
 .\build.bat
 ```
 
-[build.bat](build.bat) берёт версию из [tauri.conf.json](src-tauri/tauri.conf.json). Готовый файл – `dist/Voice Dictator-0.2.0-win-x64-Portable.exe`. Если путь слишком длинный для MSBuild, укажите короткий абсолютный путь в `CARGO_TARGET_DIR`.
+[build.bat](build.bat) берёт версию из [tauri.conf.json](src-tauri/tauri.conf.json). Готовый файл – `dist/Voice Dictator-0.2.1-win-x64-Portable.exe`. Если путь слишком длинный для MSBuild, укажите короткий абсолютный путь в `CARGO_TARGET_DIR`.
 
 </details>
 
@@ -225,4 +237,5 @@ node --test tests/portable-build.test.mjs
 
 ## Лицензия
 
-Код приложения распространяется по [лицензии MIT](LICENSE). Шрифт Noto Sans поставляется по [SIL Open Font License](static/Noto-Sans-OFL.txt).
+[MIT](LICENSE)<br>
+Шрифт Noto Sans – [SIL Open Font License 1.1](static/Noto-Sans-OFL.txt)

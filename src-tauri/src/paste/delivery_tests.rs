@@ -14,6 +14,8 @@ enum Step {
 struct Fake<'a> {
     gate: DeliveryGate,
     focus: Cell<bool>,
+    kind: FieldKind,
+    expected_write: &'static str,
     revision: Cell<u32>,
     clipboard: Cell<&'static str>,
     keys: Cell<usize>,
@@ -28,6 +30,8 @@ impl<'a> Fake<'a> {
         Self {
             gate: DeliveryGate::default(),
             focus: Cell::new(true),
+            kind: FieldKind::Editor,
+            expected_write: "dictation",
             revision: Cell::new(0),
             clipboard: Cell::new("original"),
             keys: Cell::new(0),
@@ -44,7 +48,11 @@ impl<'a> Fake<'a> {
     }
 
     fn run(&self) -> PasteStatus {
-        deliver("dictation", self, &self.gate, || {
+        self.run_with("dictation")
+    }
+
+    fn run_with(&self, text: &str) -> PasteStatus {
+        deliver(text, self, &self.gate, || {
             assert!(!self.gate.can_cancel());
             self.commits.set(self.commits.get() + 1);
         })
@@ -54,10 +62,10 @@ impl<'a> Fake<'a> {
 impl Desktop for Fake<'_> {
     type Lease = (u32, &'static str);
 
-    fn focused(&self) -> FocusCheck {
+    fn focused(&self) -> FocusCheck<FieldKind> {
         self.focus
             .get()
-            .then_some(())
+            .then_some(self.kind)
             .ok_or(FallbackReason::FocusChanged)
     }
 
@@ -71,8 +79,8 @@ impl Desktop for Fake<'_> {
             return Ok(Err(reason));
         }
         let previous = self.clipboard.get();
-        assert_eq!(text, "dictation");
-        self.copy("dictation");
+        assert_eq!(text, self.expected_write);
+        self.copy(self.expected_write);
         Ok(Ok((self.revision.get(), previous)))
     }
 
@@ -124,6 +132,83 @@ impl Desktop for Fake<'_> {
         };
         (self.step)(step, self);
     }
+}
+
+#[test]
+fn only_terminal_paste_joins_paragraphs_and_preserves_inline_spacing() {
+    let text = "\r\n  Раз,  два!  \r\n \n  Три?\rЧетыре.\u{85}Пять\u{2028}шесть\u{2029}семь… \n";
+    for (kind, expected) in [
+        (FieldKind::Editor, text),
+        (
+            FieldKind::Terminal,
+            "Раз,  два! Три? Четыре. Пять шесть семь…",
+        ),
+    ] {
+        let mut desk = Fake::new(&|_, _| {});
+        desk.kind = kind;
+        desk.expected_write = expected;
+        assert_eq!(desk.run_with(text), PasteStatus::Pasted);
+        assert_eq!((desk.commits.get(), desk.keys.get()), (1, 2));
+        assert_eq!(desk.clipboard.get(), "original");
+    }
+}
+
+#[test]
+fn failed_terminal_input_never_leaves_a_flattened_copy_for_manual_paste() {
+    let mut desk = Fake::new(&|_, _| {});
+    desk.kind = FieldKind::Terminal;
+    desk.expected_write = "One. Two.";
+    desk.clipboard.set("");
+    desk.input_error.set(true);
+    assert_eq!(
+        desk.run_with("One.\n\nTwo."),
+        PasteStatus::ResultWindow(FallbackReason::InputFailed)
+    );
+    assert_eq!(desk.clipboard.get(), "");
+}
+
+#[test]
+fn terminal_review_rejects_controls_before_trimming_or_writing() {
+    for text in [
+        "a\tb",
+        "first\r\n\tsecond",
+        "line\u{b}\n",
+        "line\n\u{c}",
+        "a\0b",
+        "a\u{1b}b",
+        "a\u{7f}b",
+        "a\u{9b}b",
+    ] {
+        let mut desk = Fake::new(&|_, _| panic!("unexpected desktop operation"));
+        desk.kind = FieldKind::Terminal;
+        assert_eq!(
+            deliver(text, &desk, &desk.gate, || panic!("unexpected input")),
+            PasteStatus::ResultWindow(FallbackReason::TerminalReview)
+        );
+        assert_eq!((desk.keys.get(), desk.revision.get()), (0, 0));
+        assert_eq!(desk.clipboard.get(), "original");
+        assert_eq!(FieldKind::Editor.prepare_text(text).unwrap(), text);
+    }
+}
+
+#[test]
+fn one_terminal_paste_restores_clipboard_and_respects_cancellation() {
+    let mut desk = Fake::new(&|_, _| {});
+    desk.kind = FieldKind::Terminal;
+    assert_eq!(desk.run(), PasteStatus::Pasted);
+    assert_eq!((desk.commits.get(), desk.keys.get()), (1, 2));
+    assert_eq!(desk.clipboard.get(), "original");
+    let paragraph = "  Длинная фраза. Ещё одно предложение. ".repeat(100);
+    assert_eq!(
+        FieldKind::Terminal.prepare_text(&paragraph).unwrap(),
+        paragraph
+    );
+
+    let mut cancelled = Fake::new(&|_, _| panic!("unexpected desktop operation"));
+    cancelled.kind = FieldKind::Terminal;
+    cancelled.gate.cancel();
+    assert_eq!(cancelled.run(), PasteStatus::Cancelled);
+    assert_eq!(cancelled.revision.get(), 0);
 }
 
 #[test]

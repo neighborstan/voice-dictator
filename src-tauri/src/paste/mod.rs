@@ -7,6 +7,8 @@ mod focus;
 #[cfg(windows)]
 mod input;
 
+#[cfg(any(windows, test))]
+use std::borrow::Cow;
 use std::sync::Mutex;
 #[cfg(any(windows, test))]
 use std::time::{Duration, Instant};
@@ -42,7 +44,37 @@ pub type Result<T> = std::result::Result<T, PasteError>;
 pub(super) type WriteOutcome<T> = Result<std::result::Result<T, FallbackReason>>;
 
 #[cfg(any(windows, test))]
-type FocusCheck = std::result::Result<(), FallbackReason>;
+type FocusCheck<T = ()> = std::result::Result<T, FallbackReason>;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Editor,
+    Terminal,
+}
+
+#[cfg(any(windows, test))]
+impl FieldKind {
+    fn prepare_text(self, text: &str) -> FocusCheck<Cow<'_, str>> {
+        const BREAKS: [char; 5] = ['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'];
+        if self == Self::Editor {
+            return Ok(Cow::Borrowed(text));
+        }
+        // Проверяем до trim, иначе табуляция в отступе останется незамеченной.
+        if text.chars().any(|c| c.is_control() && !BREAKS.contains(&c)) {
+            return Err(FallbackReason::TerminalReview);
+        }
+        if !text.contains(BREAKS) {
+            return Ok(Cow::Borrowed(text));
+        }
+        let lines: Vec<_> = text
+            .split(BREAKS)
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        Ok(Cow::Owned(lines.join(" ")))
+    }
+}
 
 /// В журнал и окно передаём только категорию. Данные поля и буфера остаются у ОС.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -55,6 +87,7 @@ pub(crate) enum FallbackReason {
     FocusTimeout,
     UnsupportedField,
     Password,
+    TerminalReview,
     FocusChanged,
     FocusUnavailable,
     ClipboardBusy,
@@ -160,6 +193,7 @@ fn fallback(gate: &DeliveryGate, reason: FallbackReason) -> PasteStatus {
     if gate.cancelled() {
         PasteStatus::Cancelled
     } else {
+        tracing::info!(?reason, "manual paste required");
         PasteStatus::ResultWindow(reason)
     }
 }
@@ -167,7 +201,7 @@ fn fallback(gate: &DeliveryGate, reason: FallbackReason) -> PasteStatus {
 #[cfg(any(windows, test))]
 trait Desktop {
     type Lease;
-    fn focused(&self) -> FocusCheck;
+    fn focused(&self) -> FocusCheck<FieldKind>;
     fn write(
         &self,
         text: &str,
@@ -185,7 +219,7 @@ trait Desktop {
 impl Desktop for focus::Target {
     type Lease = clipboard::ClipboardLease;
 
-    fn focused(&self) -> FocusCheck {
+    fn focused(&self) -> FocusCheck<FieldKind> {
         self.is_current()
     }
 
@@ -232,30 +266,37 @@ fn deliver(
     // Возврат в то же поле возможен только до захвата буфера. Получатель
     // зафиксирован при старте и никогда не заменяется текущим полем.
     let deadline = Instant::now() + Duration::from_millis(FOCUS_GRACE_MS);
-    let retries = FOCUS_GRACE_MS / FOCUS_POLL_MS;
-    for attempt in 0..=retries {
+    let mut retries = FOCUS_GRACE_MS / FOCUS_POLL_MS;
+    let kind = loop {
         if gate.cancelled() {
             return PasteStatus::Cancelled;
         }
         match desktop.focused() {
-            Ok(()) => break,
+            Ok(kind) => break kind,
             Err(reason)
                 if reason == FallbackReason::Password
-                    || attempt == retries
+                    || retries == 0
                     || Instant::now() >= deadline =>
             {
                 return fallback(gate, reason);
             }
-            Err(_) => desktop.wait(Duration::from_millis(FOCUS_POLL_MS)),
+            Err(_) => {
+                retries -= 1;
+                desktop.wait(Duration::from_millis(FOCUS_POLL_MS));
+            }
         }
-    }
+    };
+    let prepared = match kind.prepare_text(text) {
+        Ok(value) => value,
+        Err(reason) => return fallback(gate, reason),
+    };
     let can_write = || {
         desktop.focused()?;
         gate.can_cancel()
             .then_some(())
             .ok_or(FallbackReason::FocusChanged)
     };
-    let mut lease = match desktop.write(text, can_write) {
+    let mut lease = match desktop.write(&prepared, can_write) {
         Ok(Ok(lease)) => lease,
         Ok(Err(reason)) => return fallback(gate, reason),
         Err(_) => return PasteStatus::RestoreFailed { needs_result: true },
@@ -293,8 +334,14 @@ fn deliver(
                 PasteStatus::Pasted
             }
             Ok(false) => fallback(gate, refusal.get()),
-            // Ручной Ctrl+V не должен стоить пользователю предыдущей копии.
-            Err(_) if !desktop.had_contents(&lease) && desktop.owns(&lease) && gate.commit() => {
+            // Ручная вставка из буфера допустима только для исходного текста
+            // и пустого буфера. При изменении форматирования показываем обе версии.
+            Err(_)
+                if prepared.as_ref() == text
+                    && !desktop.had_contents(&lease)
+                    && desktop.owns(&lease)
+                    && gate.commit() =>
+            {
                 return PasteStatus::ClipboardOnly;
             }
             Err(_) => fallback(gate, FallbackReason::InputFailed),

@@ -7,6 +7,7 @@ const reasons: Labels = {
   focus_unavailable: ["Could not verify the original field", "Не удалось проверить исходное поле"],
   unsupported_field: ["No editable field found", "Поле для ввода недоступно"],
   password: ["Password field detected", "Выбрано поле пароля"],
+  terminal_review: ["Check control characters", "Проверьте управляющие символы"],
   focus_changed: ["The original field lost focus", "Фокус перешёл в другое поле"],
   clipboard_busy: ["Another app is using the clipboard", "Буфер обмена занят другой программой"],
   clipboard_format: ["Cannot safely restore the clipboard format", "Нельзя восстановить формат буфера"],
@@ -37,6 +38,13 @@ export function manualNotice(reason: string, ru: boolean) {
       title,
       icon: "lock",
       help: ru ? "Автовставка в поля паролей отключена" : "Automatic paste is off in password fields",
+    };
+  }
+  if (reason === "terminal_review") {
+    return {
+      title,
+      icon: "warn",
+      help: ru ? "Терминал может выполнить команду при вставке" : "Pasting may run a command in the terminal",
     };
   }
   if (reason === "restore_failed") {

@@ -1111,6 +1111,41 @@ mod tests {
     }
 
     #[test]
+    fn terminal_fallback_preserves_paragraphs_and_both_versions() {
+        let raw = "one\ntwo";
+        for (edit, reason) in [
+            (None, FallbackReason::InputFailed),
+            (Some("One.\n\nTwo."), FallbackReason::InputFailed),
+            (Some("One.\n\tTwo."), FallbackReason::TerminalReview),
+        ] {
+            let payload = ResultPayload::new(
+                &Session::default(),
+                "auto".into(),
+                raw.into(),
+                edit.map(str::to_owned),
+                None,
+            );
+            let outcome = deliver(
+                Origin::Hotkey.destination(|| ()),
+                payload,
+                &paste::DeliveryGate::default(),
+                |text, _| {
+                    assert_eq!(text, edit.unwrap_or(raw));
+                    PasteStatus::ResultWindow(reason)
+                },
+                |payload| {
+                    let json = serde_json::to_value(payload).unwrap();
+                    assert_eq!(json["reason"], serde_json::json!(reason));
+                    assert_eq!(json["original"], raw);
+                    assert_eq!(json["edited"], serde_json::json!(edit));
+                    true
+                },
+            );
+            assert_eq!(outcome, DeliveryOutcome::ResultShown);
+        }
+    }
+
+    #[test]
     fn review_can_be_cancelled_before_show_and_reports_show_errors() {
         let review = |gate: &paste::DeliveryGate, show: fn(ResultPayload) -> bool| {
             deliver(
